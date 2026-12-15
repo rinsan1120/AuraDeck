@@ -90,6 +90,15 @@ class MainActivity : Activity() {
 
     private val bgHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
+    // Undo for the most recent tab close: a slim bar at the bottom of the
+    // page area for a few seconds. Only the latest close can be undone.
+    private var undoBar: LinearLayout? = null
+    private var undoLabel: TextView? = null
+    private var undoDef: TabDef? = null
+    private var undoIndex: Int = 0
+    private var undoWasSelected: Boolean = false
+    private var undoHideRunnable: Runnable? = null
+
     // HTML5 fullscreen (e.g. YouTube) state: the page's custom view is overlaid
     // on the whole panel while fullscreen is active.
     private var customView: View? = null
@@ -298,12 +307,13 @@ class MainActivity : Activity() {
     }
 
     private fun closeAllTabs() {
+        hideUndoBar()
         tabs.toList().forEach { removeTab(it) }
         selected = null
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createTab(def: TabDef): BrowserTab {
+    private fun createTab(def: TabDef, insertAt: Int = -1): BrowserTab {
         Log.i(TAG, "Create tab '${def.title}' -> ${def.url}")
         // WebView decides dark rendering from the theme of the context it is
         // created with: a light app theme keeps every page light no matter
@@ -416,9 +426,14 @@ class MainActivity : Activity() {
         icon.setOnClickListener { selectTab(tab) }
         close.setOnClickListener { closeTab(tab) }
 
-        tabStrip.addView(header)
+        if (insertAt >= 0) {
+            tabStrip.addView(header, minOf(insertAt, tabStrip.childCount))
+            tabs.add(minOf(insertAt, tabs.size), tab)
+        } else {
+            tabStrip.addView(header)
+            tabs.add(tab)
+        }
         webContainer.addView(wv)
-        tabs.add(tab)
         loadFavicon(tab)
         // Lazy loading: the page itself is loaded on first selection
         // (see selectTab), so opening a preset only pays for the first tab.
@@ -498,6 +513,76 @@ class MainActivity : Activity() {
             val next = tabs.getOrNull(minOf(idx, tabs.size - 1))
             if (next != null) selectTab(next) else applyBackgroundPolicy()
         }
+        showUndoBar(tab.def, idx, wasSelected)
+    }
+
+    // Slim, short-lived undo bar (kept deliberately unobtrusive): overlays
+    // the bottom of the page area for UNDO_SHOW_MS, then fades away.
+    private fun showUndoBar(def: TabDef, index: Int, wasSelected: Boolean) {
+        undoDef = def
+        undoIndex = index
+        undoWasSelected = wasSelected
+        val bar = undoBar ?: buildUndoBar().also { undoBar = it }
+        if (bar.parent == null) webContainer.addView(bar)
+        bar.bringToFront()
+        undoLabel?.text = "「${tabLabelText(def.title)}」を閉じました"
+        bar.visibility = View.VISIBLE
+        undoHideRunnable?.let { bgHandler.removeCallbacks(it) }
+        val r = Runnable { hideUndoBar() }
+        undoHideRunnable = r
+        bgHandler.postDelayed(r, UNDO_SHOW_MS)
+    }
+
+    private fun buildUndoBar(): LinearLayout {
+        val label = TextView(this).apply {
+            setTextColor(Color.parseColor("#E0E0E0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        undoLabel = label
+        val undoBtn = TextView(this).apply {
+            text = "元に戻す"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(6), dp(4), dp(6))
+            setOnClickListener { undoClose() }
+            addPressScale(this)
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundResource(R.drawable.bg_btn_bar)
+            setPadding(dp(14), dp(4), dp(10), dp(4))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40), Gravity.BOTTOM
+            ).apply { setMargins(dp(10), 0, dp(10), dp(10)) }
+            visibility = View.GONE
+            addView(label)
+            addView(undoBtn)
+        }
+    }
+
+    private fun hideUndoBar() {
+        undoHideRunnable?.let { bgHandler.removeCallbacks(it) }
+        undoHideRunnable = null
+        undoBar?.visibility = View.GONE
+        undoDef = null
+    }
+
+    private fun undoClose() {
+        val def = undoDef ?: return
+        val idx = undoIndex
+        val wasSelected = undoWasSelected
+        hideUndoBar()
+        // The tab is back by the user's own action, so it no longer counts
+        // as deliberately closed for the external-add sync.
+        sessionClosedKeys.remove(tabKey(def))
+        val tab = createTab(def, insertAt = minOf(idx, tabs.size))
+        Log.i(TAG, "Undo close: restored tab '${def.title}' at $idx")
+        if (wasSelected) selectTab(tab)
     }
 
     private fun removeTab(tab: BrowserTab) {
@@ -1107,6 +1192,7 @@ class MainActivity : Activity() {
         private const val EXTRA_PRESET = "extra_preset"
         // Grace period before a background tab is actually paused.
         private const val PAUSE_GRACE_MS = 150_000L
+        private const val UNDO_SHOW_MS = 4_000L
         // Max characters of a site title shown on a tab header.
         private const val TAB_TITLE_MAX = 12
     }

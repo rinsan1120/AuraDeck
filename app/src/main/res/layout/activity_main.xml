@@ -48,7 +48,7 @@
             android:layout_width="wrap_content"
             android:layout_height="match_parent"
             android:layout_marginStart="4dp"
-            android:background="@drawable/bg_btn_bar"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
             android:maxWidth="160dp"
             android:minWidth="56dp"
             android:minHeight="40dp"
@@ -63,7 +63,7 @@
             android:layout_width="56dp"
             android:layout_height="match_parent"
             android:layout_marginStart="4dp"
-            android:background="@drawable/bg_btn_bar"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="別窓を開く"
             android:minWidth="56dp"
             android:minHeight="40dp"
@@ -77,7 +77,7 @@
             android:layout_width="56dp"
             android:layout_height="match_parent"
             android:layout_marginStart="4dp"
-            android:background="@drawable/bg_btn_bar"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="設定"
             android:minWidth="56dp"
             android:minHeight="40dp"
@@ -85,6 +85,78 @@
             android:text="⚙"
             android:textColor="#FFFFFF"
             android:textSize="22sp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/navBar"
+        android:layout_width="match_parent"
+        android:layout_height="40dp"
+        android:background="#2B2B2B"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="4dp"
+        android:paddingEnd="4dp"
+        android:paddingBottom="4dp">
+
+        <ImageButton
+            android:id="@+id/btnNavBack"
+            android:layout_width="44dp"
+            android:layout_height="match_parent"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:contentDescription="戻る"
+            android:padding="8dp"
+            android:src="@drawable/ic_nav_back" />
+
+        <ImageButton
+            android:id="@+id/btnNavForward"
+            android:layout_width="44dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="4dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:contentDescription="進む"
+            android:padding="8dp"
+            android:src="@drawable/ic_nav_forward" />
+
+        <ImageButton
+            android:id="@+id/btnNavReload"
+            android:layout_width="44dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="4dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:contentDescription="再読み込み"
+            android:padding="8dp"
+            android:src="@drawable/ic_nav_reload" />
+
+        <ImageButton
+            android:id="@+id/btnNavHome"
+            android:layout_width="44dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="4dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:contentDescription="登録したページへ戻る"
+            android:padding="8dp"
+            android:src="@drawable/ic_nav_home" />
+
+        <ImageButton
+            android:id="@+id/btnNavShare"
+            android:layout_width="44dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="4dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:contentDescription="このページを共有"
+            android:padding="9dp"
+            android:src="@drawable/ic_nav_share" />
+
+        <TextView
+            android:id="@+id/navUrl"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="10dp"
+            android:layout_weight="1"
+            android:ellipsize="middle"
+            android:singleLine="true"
+            android:textColor="#BDBDBD"
+            android:textSize="12sp" />
     </LinearLayout>
 
     <FrameLayout
@@ -161,6 +233,15 @@
                     android:text="ページをダークモードで表示"
                     android:textColor="#000000" />
 
+                <Switch
+                    android:id="@+id/swNavBar"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:minHeight="48dp"
+                    android:text="ナビバーを表示（戻る・進む・再読み込み・ホーム）"
+                    android:textColor="#000000" />
+
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -174,6 +255,44 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="vertical" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="20dp"
+                    android:text="データ"
+                    android:textColor="#000000"
+                    android:textSize="18sp" />
+
+                <Button
+                    android:id="@+id/btnClearCache"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_btn_settings"
+                    android:minHeight="48dp"
+                    android:text="キャッシュを消去（ログインは残ります）"
+                    android:textColor="#000000" />
+
+                <Button
+                    android:id="@+id/btnClearSiteData"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_btn_settings"
+                    android:minHeight="48dp"
+                    android:text="表示中のサイトのデータを消去"
+                    android:textColor="#000000" />
+
+                <Button
+                    android:id="@+id/btnClearAllData"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_btn_settings"
+                    android:minHeight="48dp"
+                    android:text="すべてのサイトデータを消去"
+                    android:textColor="#000000" />
             </LinearLayout>
         </ScrollView>
     </FrameLayout>

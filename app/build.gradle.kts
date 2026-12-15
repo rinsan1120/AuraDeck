@@ -35,8 +35,8 @@ android {
         applicationId = "jp.rin.auratabpanel"
         minSdk = 28
         targetSdk = 35
-        versionCode = 21
-        versionName = "0.2.15"
+        versionCode = 28
+        versionName = "0.2.22"
     }
 
     buildFeatures {

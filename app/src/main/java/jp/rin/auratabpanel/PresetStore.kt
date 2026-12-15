@@ -77,6 +77,12 @@ class PresetStore(context: Context) {
         }
 
     // Pages are dark by default; can be turned off in settings.
+    var navBar: Boolean
+        get() = prefs.getBoolean(KEY_NAV_BAR, true)
+        set(v) {
+            prefs.edit().putBoolean(KEY_NAV_BAR, v).apply()
+        }
+
     var darkPages: Boolean
         get() = prefs.getBoolean(KEY_DARK_PAGES, true)
         set(v) {
@@ -90,5 +96,6 @@ class PresetStore(context: Context) {
         private const val KEY_LAST = "last_preset"
         private const val KEY_DESKTOP_UA = "desktop_ua"
         private const val KEY_DARK_PAGES = "dark_pages"
+        private const val KEY_NAV_BAR = "nav_bar"
     }
 }

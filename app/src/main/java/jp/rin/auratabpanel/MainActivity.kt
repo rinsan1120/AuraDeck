@@ -79,11 +79,20 @@ class MainActivity : Activity() {
     private lateinit var presetList: LinearLayout
     private lateinit var swDesktopUa: Switch
     private lateinit var swDarkPages: Switch
+    private lateinit var swNavBar: Switch
+    private lateinit var navBar: LinearLayout
+    private lateinit var btnNavBack: ImageButton
+    private lateinit var btnNavForward: ImageButton
+    private lateinit var btnNavReload: ImageButton
+    private lateinit var btnNavHome: ImageButton
+    private lateinit var btnNavShare: ImageButton
+    private lateinit var navUrl: TextView
     private lateinit var btnPreset: Button
 
     private lateinit var defaultUa: String
     private var suppressUaCallback = false
     private var suppressDarkCallback = false
+    private var suppressNavCallback = false
 
     private val faviconCache = mutableMapOf<String, Bitmap>()
     private val faviconLoading = mutableSetOf<String>()
@@ -181,6 +190,14 @@ class MainActivity : Activity() {
         presetList = findViewById(R.id.presetList)
         swDesktopUa = findViewById(R.id.swDesktopUa)
         swDarkPages = findViewById(R.id.swDarkPages)
+        swNavBar = findViewById(R.id.swNavBar)
+        navBar = findViewById(R.id.navBar)
+        btnNavBack = findViewById(R.id.btnNavBack)
+        btnNavForward = findViewById(R.id.btnNavForward)
+        btnNavReload = findViewById(R.id.btnNavReload)
+        btnNavHome = findViewById(R.id.btnNavHome)
+        btnNavShare = findViewById(R.id.btnNavShare)
+        navUrl = findViewById(R.id.navUrl)
         btnPreset = findViewById(R.id.btnPreset)
 
         store = PresetStore(this)
@@ -244,6 +261,65 @@ class MainActivity : Activity() {
                 tabs.forEach { applyDarkMode(it.webView.settings) }
             }
         }
+
+        // Navigation bar (browser-style, directly under the tab bar).
+        navBar.visibility = if (store.navBar) View.VISIBLE else View.GONE
+        btnNavBack.apply {
+            setOnClickListener {
+                selected?.webView?.let { if (it.canGoBack()) { it.goBack(); scheduleNavUpdate() } }
+            }
+            addPressScale(this)
+        }
+        btnNavForward.apply {
+            setOnClickListener {
+                selected?.webView?.let { if (it.canGoForward()) { it.goForward(); scheduleNavUpdate() } }
+            }
+            addPressScale(this)
+        }
+        btnNavReload.apply {
+            setOnClickListener { selected?.webView?.reload() }
+            setOnLongClickListener {
+                val tab = selected ?: return@setOnLongClickListener false
+                val url = tab.webView.url ?: tab.def.url
+                // Hard reload: ask the server for a fresh copy.
+                tab.webView.loadUrl(
+                    url,
+                    mapOf("Cache-Control" to "no-cache", "Pragma" to "no-cache")
+                )
+                Toast.makeText(this@MainActivity, "キャッシュを使わず再読み込みしました", Toast.LENGTH_SHORT).show()
+                true
+            }
+            addPressScale(this)
+        }
+        btnNavHome.apply {
+            setOnClickListener {
+                val tab = selected ?: return@setOnClickListener
+                tab.webView.loadUrl(tab.def.url)
+                tab.loaded = true
+            }
+            addPressScale(this)
+        }
+        // Tap the URL to copy it.
+        navUrl.setOnClickListener {
+            val url = selected?.webView?.url ?: selected?.def?.url ?: return@setOnClickListener
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("URL", url))
+            Toast.makeText(this, "URLをコピーしました", Toast.LENGTH_SHORT).show()
+        }
+        btnNavShare.apply {
+            setOnClickListener { showSharePageDialog() }
+            addPressScale(this)
+        }
+        swNavBar.setOnCheckedChangeListener { _, checked ->
+            if (suppressNavCallback) return@setOnCheckedChangeListener
+            store.navBar = checked
+            navBar.visibility = if (checked) View.VISIBLE else View.GONE
+            Log.i(TAG, "Nav bar: $checked")
+        }
+
+        findViewById<Button>(R.id.btnClearCache).setOnClickListener { clearCacheOnly() }
+        findViewById<Button>(R.id.btnClearSiteData).setOnClickListener { confirmClearSiteData() }
+        findViewById<Button>(R.id.btnClearAllData).setOnClickListener { confirmClearAllData() }
 
         presets = store.loadPresets()
         val requested = intent?.getStringExtra(EXTRA_PRESET)
@@ -365,6 +441,7 @@ class MainActivity : Activity() {
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 Log.d(TAG, "[${def.title}] onPageStarted $url")
+                if (selected?.webView === view) updateNavBar()
                 if (favicon != null) {
                     tabs.firstOrNull { it.webView === view }?.let { t ->
                         t.icon.setImageBitmap(favicon)
@@ -376,6 +453,7 @@ class MainActivity : Activity() {
             override fun onPageFinished(view: WebView, url: String?) {
                 Log.d(TAG, "[${def.title}] onPageFinished $url")
                 CookieManager.getInstance().flush()
+                if (selected?.webView === view) updateNavBar()
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -474,6 +552,100 @@ class MainActivity : Activity() {
         }
         Log.i(TAG, "Selected tab '${tab.def.title}'")
         applyBackgroundPolicy()
+        updateNavBar()
+    }
+
+    // ---------- Navigation bar ----------
+
+    private fun updateNavBar() {
+        val tab = selected
+        val canBack = tab?.webView?.canGoBack() == true
+        val canFwd = tab?.webView?.canGoForward() == true
+        btnNavBack.isEnabled = canBack
+        btnNavBack.alpha = if (canBack) 1f else 0.35f
+        btnNavForward.isEnabled = canFwd
+        btnNavForward.alpha = if (canFwd) 1f else 0.35f
+        btnNavReload.isEnabled = tab != null
+        btnNavReload.alpha = if (tab != null) 1f else 0.35f
+        btnNavHome.isEnabled = tab != null
+        btnNavHome.alpha = if (tab != null) 1f else 0.35f
+        navUrl.text = tab?.webView?.url ?: tab?.def?.url ?: ""
+    }
+
+    // History state settles a moment after goBack/goForward; refresh shortly after.
+    private fun scheduleNavUpdate() {
+        bgHandler.postDelayed({ updateNavBar() }, 300)
+    }
+
+    // ---------- Site data ----------
+
+    private fun clearCacheOnly() {
+        tabs.forEach { it.webView.clearCache(true) }
+        Log.i(TAG, "Cache cleared")
+        Toast.makeText(this, "キャッシュを消去しました", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun confirmClearSiteData() {
+        val tab = selected
+        val url = tab?.webView?.url ?: tab?.def?.url
+        val host = url?.let {
+            try { java.net.URI(it).host } catch (e: Exception) { null }
+        }
+        if (tab == null || url == null || host == null) {
+            Toast.makeText(this, "表示中のサイトがありません", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("サイトデータの消去")
+            .setMessage("$host の Cookie とサイトデータを消去します。このサイトからはログアウトします。")
+            .setPositiveButton("消去") { _, _ -> clearSiteData(tab, url, host) }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun clearSiteData(tab: BrowserTab, url: String, host: String) {
+        val cm = CookieManager.getInstance()
+        // Expire every cookie visible at this URL (best effort per-domain:
+        // cookies are addressed by name only through the URL that sees them).
+        val raw = cm.getCookie(url)
+        if (raw != null) {
+            raw.split(";").forEach { part ->
+                val name = part.trim().substringBefore("=")
+                if (name.isNotEmpty()) {
+                    cm.setCookie(url, "$name=; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+                }
+            }
+        }
+        val origin = try {
+            val u = java.net.URI(url)
+            "${u.scheme}://${u.host}"
+        } catch (e: Exception) {
+            url
+        }
+        android.webkit.WebStorage.getInstance().deleteOrigin(origin)
+        cm.flush()
+        Log.i(TAG, "Site data cleared for $host")
+        Toast.makeText(this, "$host のデータを消去しました", Toast.LENGTH_SHORT).show()
+        tab.webView.reload()
+    }
+
+    private fun confirmClearAllData() {
+        AlertDialog.Builder(this)
+            .setTitle("すべてのサイトデータを消去")
+            .setMessage("すべてのサイトの Cookie とサイトデータを消去します。開いているすべてのタブでログアウトします。")
+            .setPositiveButton("消去") { _, _ ->
+                val cm = CookieManager.getInstance()
+                cm.removeAllCookies {
+                    cm.flush()
+                }
+                android.webkit.WebStorage.getInstance().deleteAllData()
+                tabs.forEach { it.webView.clearCache(true) }
+                Log.i(TAG, "All site data cleared")
+                Toast.makeText(this, "すべてのサイトデータを消去しました", Toast.LENGTH_SHORT).show()
+                tabs.forEach { if (it.loaded) it.webView.reload() }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
     }
 
     // Per-site background policy: tabs whose site is set to "pause in background"
@@ -525,6 +697,7 @@ class MainActivity : Activity() {
             if (next != null) selectTab(next) else applyBackgroundPolicy()
         }
         showUndoBar(tab.def, idx, wasSelected)
+        updateNavBar()
     }
 
     // Slim, short-lived undo bar (kept deliberately unobtrusive): overlays
@@ -737,16 +910,101 @@ class MainActivity : Activity() {
 
     // Radio-button preset chooser used by both the preset-switch button and the
     // new-window button.
-    private fun showPresetPicker(title: String, checkedIdx: Int, onPick: (Preset) -> Unit) {
+    private fun showPresetPicker(
+        title: String,
+        checkedIdx: Int,
+        okLabel: String = "開く",
+        onPick: (Preset) -> Unit
+    ) {
         if (presets.isEmpty()) return
         val names = presets.map { it.name }.toTypedArray()
         var sel = checkedIdx.coerceIn(0, presets.size - 1)
         AlertDialog.Builder(this)
             .setTitle(title)
             .setSingleChoiceItems(names, sel) { _, which -> sel = which }
-            .setPositiveButton("開く") { _, _ -> onPick(presets[sel]) }
+            .setPositiveButton(okLabel) { _, _ -> onPick(presets[sel]) }
             .setNegativeButton("キャンセル", null)
             .show()
+    }
+
+    // ---------- Share the current page ----------
+
+    private fun showSharePageDialog() {
+        val tab = selected ?: return
+        val pageUrl = tab.webView.url ?: tab.def.url
+        val pageTitle = tab.webView.title?.takeIf { it.isNotBlank() } ?: tab.def.title
+        AlertDialog.Builder(this)
+            .setTitle("このページを共有")
+            .setItems(arrayOf("プリセットに追加", "他のアプリで共有")) { _, which ->
+                when (which) {
+                    0 -> {
+                        reloadPresets()
+                        showPresetPicker(
+                            "追加先のプリセット",
+                            presets.indexOfFirst { it === currentPreset },
+                            okLabel = "次へ"
+                        ) { target -> showSavePageDialog(target, pageTitle, pageUrl) }
+                    }
+                    1 -> sharePageExternally(pageTitle, pageUrl)
+                }
+            }
+            .show()
+    }
+
+    private fun showSavePageDialog(target: Preset, pageTitle: String, pageUrl: String) {
+        val titleEt = EditText(this).apply {
+            setText(pageTitle)
+            setSingleLine()
+            setSelection(pageTitle.length)
+        }
+        val urlTv = TextView(this).apply {
+            text = pageUrl
+            setTextColor(Color.parseColor("#555555"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(8), 0, 0)
+        }
+        val cbKeep = CheckBox(this).apply {
+            text = "バックグラウンドでも動作継続する"
+            setTextColor(Color.BLACK)
+            isChecked = false
+            setPadding(0, dp(10), 0, 0)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(titleEt)
+            addView(urlTv)
+            addView(cbKeep)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("「${target.name}」に追加")
+            .setView(box)
+            .setPositiveButton("追加") { _, _ ->
+                if (target.tabs.any { it.url == pageUrl }) {
+                    Toast.makeText(this, "そのページは既に入っています", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val title = titleEt.text.toString().ifBlank { pageTitle }
+                val def = TabDef(title, pageUrl, pauseBg = !cbKeep.isChecked)
+                target.tabs.add(def)
+                persistPresets()
+                Log.i(TAG, "Saved current page to preset '${target.name}': $pageUrl")
+                Toast.makeText(this, "「${target.name}」に追加しました", Toast.LENGTH_SHORT).show()
+                if (target === currentPreset && !currentPresetDetached()) {
+                    selectTab(createTab(def))
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun sharePageExternally(pageTitle: String, pageUrl: String) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, pageTitle)
+            putExtra(Intent.EXTRA_TEXT, pageUrl)
+        }
+        startActivity(Intent.createChooser(intent, "このページを共有"))
     }
 
     // ---------- Add site to current preset (small "+" after the last tab) ----------
@@ -826,6 +1084,9 @@ class MainActivity : Activity() {
             suppressDarkCallback = true
             swDarkPages.isChecked = store.darkPages
             suppressDarkCallback = false
+            suppressNavCallback = true
+            swNavBar.isChecked = store.navBar
+            suppressNavCallback = false
             refreshPresetList()
         }
     }
@@ -849,10 +1110,16 @@ class MainActivity : Activity() {
             val headerRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(14), 0, dp(2))
+                // Gray band with white text, so each preset reads as a block.
+                // The gray is kept dark enough for white text to stay legible.
+                setBackgroundColor(Color.parseColor("#757575"))
+                setPadding(dp(10), dp(8), dp(6), dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, dp(14), 0, dp(4)) }
                 val nameTv = TextView(this@MainActivity).apply {
                     text = p.name + if (isCurrent) "（使用中）" else ""
-                    setTextColor(Color.BLACK)
+                    setTextColor(Color.WHITE)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
                     typeface = android.graphics.Typeface.DEFAULT_BOLD
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -899,6 +1166,15 @@ class MainActivity : Activity() {
             }
             p.tabs.forEach { def ->
                 presetList.addView(siteRow(p, def))
+                // Thin divider under each site row: the title sits far from
+                // the right-side checkbox/buttons, so the line ties the row
+                // together visually.
+                presetList.addView(View(this).apply {
+                    setBackgroundColor(Color.parseColor("#E0E0E0"))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(1)
+                    ).apply { setMargins(dp(16), 0, dp(8), 0) }
+                })
             }
         }
         // "+" at the very bottom of the preset list: create a new (empty) preset.

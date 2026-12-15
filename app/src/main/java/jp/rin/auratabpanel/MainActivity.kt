@@ -1,0 +1,1113 @@
+package jp.rin.auratabpanel
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.os.Bundle
+import android.util.Log
+import android.util.TypedValue
+import android.content.Context
+import android.view.DragEvent
+import android.view.ContextThemeWrapper
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import java.net.HttpURLConnection
+import java.net.URL
+
+class MainActivity : Activity() {
+
+    private class BrowserTab(
+        var def: TabDef, val webView: WebView, val header: LinearLayout,
+        val icon: ImageView, val label: TextView, val close: TextView
+    ) {
+        // False until the tab is selected for the first time and its page is
+        // actually loaded (lazy loading: unopened tabs cost no page memory).
+        var loaded = false
+        // True while this tab is paused by the per-site background policy.
+        var bgPaused = false
+        // Scheduled pause (grace period) while this tab is in the background.
+        var pendingPause: Runnable? = null
+    }
+
+    // Local state carried through a site-row drag (settings preset list).
+    private class DragSite(val preset: Preset, val def: TabDef)
+
+    private lateinit var store: PresetStore
+    private lateinit var presets: MutableList<Preset>
+    private var currentPreset: Preset? = null
+    // True when this window was launched as a secondary window for a specific
+    // preset. Secondary windows must not overwrite the shared lastPresetName,
+    // or the windows would fight over the startup preset.
+    private var isSecondaryWindow = false
+
+    private val tabs = mutableListOf<BrowserTab>()
+    private var selected: BrowserTab? = null
+
+    private lateinit var tabStrip: LinearLayout
+    private lateinit var webContainer: FrameLayout
+    private lateinit var settingsPanel: ScrollView
+    private lateinit var presetList: LinearLayout
+    private lateinit var swDesktopUa: Switch
+    private lateinit var swDarkPages: Switch
+    private lateinit var btnPreset: Button
+
+    private lateinit var defaultUa: String
+    private var suppressUaCallback = false
+    private var suppressDarkCallback = false
+
+    private val faviconCache = mutableMapOf<String, Bitmap>()
+    private val faviconLoading = mutableSetOf<String>()
+
+    private val bgHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    // HTML5 fullscreen (e.g. YouTube) state: the page's custom view is overlaid
+    // on the whole panel while fullscreen is active.
+    private var customView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+
+    private val chromeClient = object : WebChromeClient() {
+        override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+            Log.i(TAG, "onShowCustomView")
+            if (customView != null) {
+                callback.onCustomViewHidden()
+                return
+            }
+            customView = view
+            customViewCallback = callback
+            val content = findViewById<ViewGroup>(android.R.id.content)
+            content.addView(
+                view,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            view.bringToFront()
+        }
+
+        override fun onHideCustomView() {
+            Log.i(TAG, "onHideCustomView")
+            exitFullscreen()
+        }
+    }
+
+    private fun exitFullscreen() {
+        val v = customView ?: return
+        (v.parent as? ViewGroup)?.removeView(v)
+        customView = null
+        val cb = customViewCallback
+        customViewCallback = null
+        if (cb != null) {
+            try {
+                cb.onCustomViewHidden()
+            } catch (e: Exception) {
+                Log.w(TAG, "onCustomViewHidden failed: ${e.message}")
+            }
+        }
+    }
+
+    override fun onBackPressed() {
+        if (customView != null) {
+            exitFullscreen()
+            return
+        }
+        super.onBackPressed()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        // Insets: apply systemBars padding to the root (same approach as SoraSpike).
+        val root = findViewById<View>(R.id.root)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+
+        tabStrip = findViewById(R.id.tabStrip)
+        webContainer = findViewById(R.id.webContainer)
+        settingsPanel = findViewById(R.id.settingsPanel)
+        presetList = findViewById(R.id.presetList)
+        swDesktopUa = findViewById(R.id.swDesktopUa)
+        swDarkPages = findViewById(R.id.swDarkPages)
+        btnPreset = findViewById(R.id.btnPreset)
+
+        store = PresetStore(this)
+        defaultUa = WebSettings.getDefaultUserAgent(this)
+        Log.i(TAG, "Default UA: $defaultUa")
+
+        CookieManager.getInstance().setAcceptCookie(true)
+
+        findViewById<TextView>(R.id.txtVersion).text =
+            "バージョン ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
+
+        // Small "+" right after the last tab (Chrome style): add a site to the current preset.
+        findViewById<TextView>(R.id.btnAddSite).setOnClickListener { showAddTabDialog() }
+        // Preset switch for THIS window.
+        btnPreset.apply {
+            setOnClickListener { showPresetPicker("このパネルのプリセット", presets.indexOfFirst { it === currentPreset }) { openPreset(it) } }
+            addPressScale(this)
+        }
+        // Big "+": open another window; the preset is chosen in a radio dialog.
+        findViewById<Button>(R.id.btnNewWindow).apply {
+            setOnClickListener {
+                showPresetPicker("別窓で開くプリセット", 0) { launchSeparateWindow(it) }
+            }
+            addPressScale(this)
+        }
+        findViewById<Button>(R.id.btnSettings).apply {
+            // The gear toggles: it also closes the settings panel while it is open.
+            setOnClickListener { toggleSettings(settingsPanel.visibility != View.VISIBLE) }
+            addPressScale(this)
+        }
+        findViewById<ImageButton>(R.id.btnBackSettings).apply {
+            setOnClickListener { toggleSettings(false) }
+            addPressScale(this)
+        }
+
+        swDesktopUa.isChecked = store.desktopUa
+        swDesktopUa.setOnCheckedChangeListener { _, checked ->
+            if (suppressUaCallback) return@setOnCheckedChangeListener
+            store.desktopUa = checked
+            Log.i(TAG, "UA switched: ${if (checked) "desktop" else "default"}; applying to ${tabs.size} tabs")
+            tabs.forEach {
+                it.webView.settings.userAgentString = currentUa()
+                applyViewportMode(it.webView.settings)
+                it.webView.reload()
+            }
+        }
+
+        swDarkPages.isChecked = store.darkPages
+        swDarkPages.setOnCheckedChangeListener { _, checked ->
+            if (suppressDarkCallback) return@setOnCheckedChangeListener
+            store.darkPages = checked
+            Log.i(TAG, "Dark pages: $checked; rebuilding ${tabs.size} tabs")
+            // The WebView theme is fixed at creation time, so toggling page
+            // dark mode rebuilds the open tabs (pages reload once).
+            val preset = currentPreset
+            if (preset != null && tabs.isNotEmpty()) {
+                tabs.toList().forEach { removeTab(it) }
+                selected = null
+                openPreset(preset)
+            } else {
+                tabs.forEach { applyDarkMode(it.webView.settings) }
+            }
+        }
+
+        presets = store.loadPresets()
+        val requested = intent?.getStringExtra(EXTRA_PRESET)
+        isSecondaryWindow = requested != null
+        val start = presets.firstOrNull { it.name == requested }
+            ?: presets.firstOrNull { it.name == store.lastPresetName }
+            ?: presets.first()
+        if (isSecondaryWindow) Log.i(TAG, "Secondary window for preset '${start.name}'")
+        openPreset(start)
+    }
+
+    // ---------- Button press feedback (Uruha v3.5 section 7.1: scale 0.96 / 150ms ease-out) ----------
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun addPressScale(v: View) {
+        v.setOnTouchListener { view, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> if (view.isEnabled) {
+                    view.pivotX = view.width / 2f
+                    view.pivotY = view.height / 2f
+                    view.animate().scaleX(0.96f).scaleY(0.96f)
+                        .setDuration(150).setInterpolator(DecelerateInterpolator()).start()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    view.animate().scaleX(1f).scaleY(1f)
+                        .setDuration(150).setInterpolator(DecelerateInterpolator()).start()
+            }
+            false
+        }
+    }
+
+    // ---------- UA ----------
+
+    private fun desktopUaString(): String =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/131.0.0.0 Safari/537.36"
+
+    private fun currentUa(): String = if (store.desktopUa) desktopUaString() else defaultUa
+
+    private fun applyViewportMode(s: WebSettings) {
+        val desktop = store.desktopUa
+        s.useWideViewPort = desktop
+        s.loadWithOverviewMode = desktop
+    }
+
+    // Darken web content: pages with a dark theme switch to it, others are
+    // algorithmically darkened. forceDark covers API 29-32; on 33+ the
+    // algorithmic-darkening flag is its successor, so set both.
+    @Suppress("DEPRECATION")
+    private fun applyDarkMode(s: WebSettings) {
+        val dark = store.darkPages
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            s.setAlgorithmicDarkeningAllowed(dark)
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            s.forceDark = if (dark) WebSettings.FORCE_DARK_ON else WebSettings.FORCE_DARK_OFF
+        }
+    }
+
+    // ---------- Presets / tabs ----------
+
+    private fun openPreset(preset: Preset) {
+        Log.i(TAG, "Opening preset '${preset.name}' with ${preset.tabs.size} tabs")
+        sessionClosedKeys.clear()
+        closeAllTabs()
+        currentPreset = preset
+        btnPreset.text = preset.name
+        if (!isSecondaryWindow) store.lastPresetName = preset.name
+        preset.tabs.forEach { createTab(it) }
+        tabs.firstOrNull()?.let { selectTab(it) }
+        refreshPresetList()
+    }
+
+    private fun closeAllTabs() {
+        tabs.toList().forEach { removeTab(it) }
+        selected = null
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createTab(def: TabDef): BrowserTab {
+        Log.i(TAG, "Create tab '${def.title}' -> ${def.url}")
+        // WebView decides dark rendering from the theme of the context it is
+        // created with: a light app theme keeps every page light no matter
+        // what the settings say. So when page dark mode is on, create the
+        // WebView inside a dark theme wrapper (the rest of the app UI keeps
+        // the light theme). Sites honoring prefers-color-scheme then pick
+        // their own dark theme; the rest get algorithmic darkening.
+        val webContext: Context = if (store.darkPages) {
+            ContextThemeWrapper(this, android.R.style.Theme_Material_NoActionBar)
+        } else {
+            this
+        }
+        val wv = WebView(webContext)
+        wv.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        wv.visibility = View.GONE
+        val s = wv.settings
+        s.javaScriptEnabled = true
+        s.domStorageEnabled = true
+        s.javaScriptCanOpenWindowsAutomatically = true
+        s.setSupportMultipleWindows(false)
+        s.builtInZoomControls = true
+        s.displayZoomControls = false
+        s.userAgentString = currentUa()
+        applyViewportMode(s)
+        applyDarkMode(s)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+
+        wv.webChromeClient = chromeClient
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val scheme = request.url.scheme
+                // Keep http(s) inside the WebView; ignore other schemes (intent:, etc.).
+                return !(scheme == "http" || scheme == "https" || scheme == "about")
+            }
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                Log.d(TAG, "[${def.title}] onPageStarted $url")
+                if (favicon != null) {
+                    tabs.firstOrNull { it.webView === view }?.let { t ->
+                        t.icon.setImageBitmap(favicon)
+                        t.icon.visibility = View.VISIBLE
+                    }
+                }
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                Log.d(TAG, "[${def.title}] onPageFinished $url")
+                CookieManager.getInstance().flush()
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                Log.e(
+                    TAG,
+                    "[${def.title}] onReceivedError url=${request.url} main=${request.isForMainFrame} " +
+                        "code=${error.errorCode} desc=${error.description}"
+                )
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView, request: WebResourceRequest, errorResponse: android.webkit.WebResourceResponse
+            ) {
+                Log.w(
+                    TAG,
+                    "[${def.title}] HTTP ${errorResponse.statusCode} url=${request.url} main=${request.isForMainFrame}"
+                )
+            }
+        }
+
+        val icon = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                marginStart = dp(10)
+            }
+            visibility = View.GONE
+        }
+        val label = TextView(this).apply {
+            text = tabLabelText(def.title)
+            setTextColor(Color.parseColor("#BDBDBD"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER_VERTICAL
+            maxLines = 1
+            minWidth = dp(48)
+            setPadding(dp(6), 0, dp(6), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        val close = TextView(this).apply {
+            text = "×"
+            setTextColor(Color.parseColor("#9E9E9E"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            gravity = Gravity.CENTER
+            minWidth = dp(40)
+            layoutParams = LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            addView(icon)
+            addView(label)
+            addView(close)
+        }
+        val tab = BrowserTab(def, wv, header, icon, label, close)
+        label.setOnClickListener { selectTab(tab) }
+        icon.setOnClickListener { selectTab(tab) }
+        close.setOnClickListener { closeTab(tab) }
+
+        tabStrip.addView(header)
+        webContainer.addView(wv)
+        tabs.add(tab)
+        loadFavicon(tab)
+        // Lazy loading: the page itself is loaded on first selection
+        // (see selectTab), so opening a preset only pays for the first tab.
+        return tab
+    }
+
+    private fun selectTab(tab: BrowserTab) {
+        // Tapping a tab while the settings panel is open shows that site:
+        // close the settings first so the page is actually visible.
+        if (settingsPanel.visibility == View.VISIBLE) toggleSettings(false)
+        if (!tab.loaded) {
+            tab.loaded = true
+            Log.i(TAG, "First load of tab '${tab.def.title}' -> ${tab.def.url}")
+            tab.webView.loadUrl(tab.def.url)
+        }
+        selected = tab
+        tabs.forEach {
+            val on = it === tab
+            it.webView.visibility = if (on) View.VISIBLE else View.GONE
+            // Selected tab only: slightly lighter gray than the bar (#2B2B2B) with white text.
+            // Unselected tabs blend into the bar, with muted light text so they stay readable.
+            if (on) it.header.setBackgroundResource(R.drawable.bg_tab_selected)
+            else it.header.setBackgroundColor(Color.TRANSPARENT)
+            it.label.setTextColor(if (on) Color.WHITE else Color.parseColor("#BDBDBD"))
+            it.close.setTextColor(if (on) Color.WHITE else Color.parseColor("#9E9E9E"))
+            it.label.setTypeface(null, if (on) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        }
+        Log.i(TAG, "Selected tab '${tab.def.title}'")
+        applyBackgroundPolicy()
+    }
+
+    // Per-site background policy: tabs whose site is set to "pause in background"
+    // are paused a few minutes after they leave the front (grace period), and
+    // resumed as soon as they come back. "Keep playing" sites are never paused.
+    // Uses the per-WebView onPause/onResume (not pauseTimers, which is global
+    // to the whole process and would stop the media tabs too).
+    private fun applyBackgroundPolicy() {
+        tabs.forEach { t ->
+            val shouldPause = t !== selected && t.def.pauseBg
+            if (shouldPause) {
+                if (!t.bgPaused && t.pendingPause == null) {
+                    val r = Runnable {
+                        t.pendingPause = null
+                        if (selected !== t && t.def.pauseBg && tabs.contains(t)) {
+                            t.webView.onPause()
+                            t.bgPaused = true
+                            Log.i(TAG, "Background-paused tab '${t.def.title}'")
+                        }
+                    }
+                    t.pendingPause = r
+                    bgHandler.postDelayed(r, PAUSE_GRACE_MS)
+                }
+            } else {
+                t.pendingPause?.let {
+                    bgHandler.removeCallbacks(it)
+                    t.pendingPause = null
+                }
+                if (t.bgPaused) {
+                    t.webView.onResume()
+                    t.bgPaused = false
+                    Log.i(TAG, "Resumed tab '${t.def.title}'")
+                }
+            }
+        }
+    }
+
+    private fun closeTab(tab: BrowserTab) {
+        val idx = tabs.indexOf(tab)
+        val wasSelected = selected === tab
+        // Remember deliberate closes so the external-add sync does not
+        // resurrect this tab when the window regains focus.
+        sessionClosedKeys.add(tabKey(tab.def))
+        removeTab(tab)
+        Log.i(TAG, "Closed tab '${tab.def.title}'")
+        if (wasSelected) {
+            selected = null
+            val next = tabs.getOrNull(minOf(idx, tabs.size - 1))
+            if (next != null) selectTab(next) else applyBackgroundPolicy()
+        }
+    }
+
+    private fun removeTab(tab: BrowserTab) {
+        if (customView != null) exitFullscreen()
+        tab.pendingPause?.let {
+            bgHandler.removeCallbacks(it)
+            tab.pendingPause = null
+        }
+        tabs.remove(tab)
+        tabStrip.removeView(tab.header)
+        webContainer.removeView(tab.webView)
+        tab.webView.stopLoading()
+        tab.webView.destroy()
+    }
+
+    // ---------- Favicons ----------
+
+    private fun loadFavicon(tab: BrowserTab) {
+        val host = try {
+            java.net.URI(tab.def.url).host
+        } catch (e: Exception) {
+            null
+        } ?: return
+        synchronized(faviconCache) {
+            val cached = faviconCache[host]
+            if (cached != null) {
+                tab.icon.setImageBitmap(cached)
+                tab.icon.visibility = View.VISIBLE
+                return
+            }
+            if (!faviconLoading.add(host)) return
+        }
+        Thread {
+            val bmp = fetchFavicon(host)
+            runOnUiThread {
+                synchronized(faviconCache) {
+                    faviconLoading.remove(host)
+                    if (bmp != null) faviconCache[host] = bmp
+                }
+                if (bmp != null && tabs.contains(tab)) {
+                    tab.icon.setImageBitmap(bmp)
+                    tab.icon.visibility = View.VISIBLE
+                }
+            }
+        }.start()
+    }
+
+    private fun fetchFavicon(host: String): Bitmap? {
+        val candidates = listOf(
+            "https://www.google.com/s2/favicons?domain=$host&sz=64",
+            "https://$host/favicon.ico"
+        )
+        for (u in candidates) {
+            try {
+                val conn = URL(u).openConnection() as HttpURLConnection
+                conn.connectTimeout = 4000
+                conn.readTimeout = 4000
+                conn.instanceFollowRedirects = true
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+                conn.inputStream.use { input ->
+                    val bmp = BitmapFactory.decodeStream(input)
+                    if (bmp != null) return bmp
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "Favicon fetch failed for $u: ${e.message}")
+            }
+        }
+        return null
+    }
+
+    // ---------- Multi-window / preset data sync ----------
+
+    // Presets are one shared stored list, but every window holds its own in-memory
+    // copy. Reload before showing settings and before mutating, so one window's
+    // save cannot roll back another window's edits or resurrect a deleted preset.
+    private fun reloadPresets() {
+        val curName = currentPreset?.name
+        presets = store.loadPresets()
+        val fresh = presets.firstOrNull { it.name == curName }
+        if (fresh != null) currentPreset = fresh
+        // If the current preset was deleted in another window, currentPreset keeps
+        // pointing at the detached object; definition saves from this window are
+        // skipped (see currentPresetDetached) so the deletion is not undone.
+    }
+
+    private fun currentPresetDetached(): Boolean =
+        currentPreset != null && presets.none { it === currentPreset }
+
+    private fun tabKey(def: TabDef): String = "${def.title}\n${def.url}"
+
+    // Sites added from outside this window (share sheet, another window) are
+    // only in the stored definitions; the open tabs do not know about them.
+    // When the window comes back from being stopped, reload the definitions
+    // and append tabs for sites that are new here. Tabs the user closed by
+    // hand in this window stay closed (sessionClosedKeys).
+    private var wasStopped = false
+    private val sessionClosedKeys = mutableSetOf<String>()
+
+    override fun onStop() {
+        wasStopped = true
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (wasStopped) {
+            wasStopped = false
+            syncExternalAdditions()
+        }
+    }
+
+    private fun syncExternalAdditions() {
+        if (currentPreset == null) return
+        reloadPresets()
+        val fresh = currentPreset ?: return
+        if (currentPresetDetached()) return
+        // Rebind live tabs to the fresh definition objects.
+        tabs.forEach { t ->
+            fresh.tabs.firstOrNull { tabKey(it) == tabKey(t.def) }?.let { t.def = it }
+        }
+        fresh.tabs.forEach { def ->
+            val isOpen = tabs.any { tabKey(it.def) == tabKey(def) }
+            if (!isOpen && tabKey(def) !in sessionClosedKeys) {
+                createTab(def)
+                Log.i(TAG, "Tab appeared from external add: '${def.title}'")
+            }
+        }
+    }
+
+    private fun persistPresets() {
+        store.savePresets(presets)
+    }
+
+    private fun launchSeparateWindow(preset: Preset) {
+        Log.i(TAG, "Launch separate window for preset '${preset.name}'")
+        startActivity(Intent(this, MainActivity::class.java).apply {
+            putExtra(EXTRA_PRESET, preset.name)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+        })
+    }
+
+    // Radio-button preset chooser used by both the preset-switch button and the
+    // new-window button.
+    private fun showPresetPicker(title: String, checkedIdx: Int, onPick: (Preset) -> Unit) {
+        if (presets.isEmpty()) return
+        val names = presets.map { it.name }.toTypedArray()
+        var sel = checkedIdx.coerceIn(0, presets.size - 1)
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setSingleChoiceItems(names, sel) { _, which -> sel = which }
+            .setPositiveButton("開く") { _, _ -> onPick(presets[sel]) }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    // ---------- Add site to current preset (small "+" after the last tab) ----------
+
+    private fun normalizeUrl(raw: String): String {
+        val t = raw.trim()
+        return if (t.contains("://")) t else "https://$t"
+    }
+
+    private fun showAddTabDialog() {
+        reloadPresets()
+        val preset = currentPreset
+        if (preset == null || currentPresetDetached()) {
+            Toast.makeText(this, "プリセットを開いてからタブを追加してください", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val titleEt = EditText(this).apply { hint = "タイトル"; setSingleLine() }
+        val urlEt = EditText(this).apply { hint = "https://..."; setSingleLine() }
+        // Prefill from the clipboard when it holds something URL-like, so the
+        // common "copy in another app, add here" flow needs no paste action.
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            val clipText = cm.primaryClip
+                ?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+            if (!clipText.isNullOrBlank() &&
+                (clipText.contains("://") || clipText.matches(Regex("^[\\w.-]+\\.[a-zA-Z]{2,}(/\\S*)?$")))
+            ) {
+                urlEt.setText(clipText)
+                urlEt.setSelection(clipText.length)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Clipboard prefill failed", e)
+        }
+        val cbKeep = CheckBox(this).apply {
+            text = "バックグラウンドでも動作継続する"
+            setTextColor(Color.BLACK)
+            isChecked = false
+            setPadding(0, dp(10), 0, 0)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(titleEt)
+            addView(urlEt)
+            addView(cbKeep)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("タブを追加（${preset.name}）")
+            .setView(box)
+            .setPositiveButton("追加") { _, _ ->
+                val url = urlEt.text.toString()
+                if (url.isBlank()) {
+                    Toast.makeText(this, "URL を入力してください", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val full = normalizeUrl(url)
+                val title = titleEt.text.toString().ifBlank { full.substringAfter("://").substringBefore('/') }
+                val def = TabDef(title, full, pauseBg = !cbKeep.isChecked)
+                preset.tabs.add(def)
+                persistPresets()
+                selectTab(createTab(def))
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    // ---------- Settings ----------
+
+    private fun toggleSettings(show: Boolean) {
+        settingsPanel.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) {
+            reloadPresets()
+            suppressUaCallback = true
+            swDesktopUa.isChecked = store.desktopUa
+            suppressUaCallback = false
+            suppressDarkCallback = true
+            swDarkPages.isChecked = store.darkPages
+            suppressDarkCallback = false
+            refreshPresetList()
+        }
+    }
+
+    private fun iconButton(resId: Int, desc: String, onClick: () -> Unit): ImageButton {
+        return ImageButton(this).apply {
+            setImageResource(resId)
+            contentDescription = desc
+            setBackgroundResource(R.drawable.bg_btn_settings)
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginStart = dp(6) }
+            setPadding(dp(9), dp(9), dp(9), dp(9))
+            setOnClickListener { onClick() }
+            addPressScale(this)
+        }
+    }
+
+    private fun refreshPresetList() {
+        presetList.removeAllViews()
+        presets.forEach { p ->
+            val isCurrent = p === currentPreset
+            val headerRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(14), 0, dp(2))
+                val nameTv = TextView(this@MainActivity).apply {
+                    text = p.name + if (isCurrent) "（使用中）" else ""
+                    setTextColor(Color.BLACK)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                    typeface = android.graphics.Typeface.DEFAULT_BOLD
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                addView(nameTv)
+                addView(iconButton(R.drawable.ic_edit, "名前を変更") { showRenamePresetDialog(p) })
+                addView(iconButton(R.drawable.ic_delete, "プリセットを削除") { confirmDeletePreset(p) })
+            }
+            // Dropping a site on a preset header appends it to that preset.
+            headerRow.setOnDragListener(siteDropListener(p) { null })
+            presetList.addView(headerRow)
+
+            if (p.tabs.isEmpty()) {
+                val empty = TextView(this).apply {
+                    text = "　（サイトなし）"
+                    setTextColor(Color.GRAY)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(dp(16), dp(4), 0, dp(4))
+                }
+                empty.setOnDragListener(siteDropListener(p) { null })
+                presetList.addView(empty)
+            }
+            if (p.tabs.isNotEmpty()) {
+                // Column caption for the per-site checkbox column, right edge
+                // aligned over the checkbox (spacer = edit + remove buttons).
+                val caption = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, dp(2), 0, 0)
+                    val cap = TextView(this@MainActivity).apply {
+                        text = "バックグラウンド時\n動作継続"
+                        setTextColor(Color.GRAY)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                        gravity = Gravity.END
+                        layoutParams = LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                        )
+                    }
+                    addView(cap)
+                    addView(View(this@MainActivity).apply {
+                        layoutParams = LinearLayout.LayoutParams(dp(100), 1)
+                    })
+                }
+                presetList.addView(caption)
+            }
+            p.tabs.forEach { def ->
+                presetList.addView(siteRow(p, def))
+            }
+        }
+        // "+" at the very bottom of the preset list: create a new (empty) preset.
+        val addRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(14), 0, dp(6))
+            val iv = ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_add)
+                contentDescription = "プリセットを追加"
+                layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+            }
+            addView(iv)
+            setOnClickListener { showNewPresetDialog() }
+            addPressScale(this)
+        }
+        presetList.addView(addRow)
+    }
+
+    private fun siteRow(preset: Preset, def: TabDef): LinearLayout {
+        // The current TabDef for this row; replaced (not mutated) when the
+        // background behavior is toggled, so keep one reference up to date.
+        var curDef = def
+        val row = LinearLayout(this).apply rowApply@{
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(6), 0, dp(6))
+            tag = curDef
+            val grip = TextView(this@MainActivity).apply {
+                text = "☰"
+                setTextColor(Color.GRAY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setPadding(0, 0, dp(10), 0)
+            }
+            val title = TextView(this@MainActivity).apply {
+                text = def.title
+                setTextColor(Color.BLACK)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                maxLines = 1
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            // Single checkbox for the background behavior (column caption
+            // above the rows explains it): checked = keeps running in the
+            // background, unchecked = pauses after the grace period.
+            val cbKeep = CheckBox(this@MainActivity).apply {
+                isChecked = !curDef.pauseBg
+                setOnCheckedChangeListener { _, checked ->
+                    val newPause = !checked
+                    if (newPause == curDef.pauseBg) return@setOnCheckedChangeListener
+                    val idx = preset.tabs.indexOfFirst { it === curDef }
+                    if (idx < 0) return@setOnCheckedChangeListener
+                    val updated = TabDef(curDef.title, curDef.url, newPause)
+                    preset.tabs[idx] = updated
+                    tabs.firstOrNull { it.def === curDef }?.let { it.def = updated }
+                    curDef = updated
+                    this@rowApply.tag = updated
+                    persistPresets()
+                    Log.i(TAG, "Site '${updated.title}' background pause -> $newPause")
+                    applyBackgroundPolicy()
+                }
+            }
+            addView(grip)
+            addView(title)
+            addView(cbKeep)
+            // Half-a-button gap so the checkbox column keeps its distance
+            // from the edit button (the caption row has the matching offset).
+            addView(View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(20), 1)
+            })
+            addView(iconButton(R.drawable.ic_edit, "サイトを編集") {
+                showEditSiteDialog(preset, curDef) { updated ->
+                    curDef = updated
+                    this@rowApply.tag = updated
+                    title.text = updated.title
+                }
+            })
+            addView(iconButton(R.drawable.ic_close, "サイトを外す") { removeSite(preset, curDef) })
+        }
+        row.setOnLongClickListener {
+            val data = ClipData.newPlainText("site", curDef.title)
+            row.startDragAndDrop(data, View.DragShadowBuilder(row), DragSite(preset, curDef), 0)
+            true
+        }
+        row.setOnDragListener(siteDropListener(preset) { row.tag as? TabDef })
+        return row
+    }
+
+    // Drop target: dropping on a site row inserts before that site; dropping on a
+    // preset header (targetDef == null) appends to the end of that preset.
+    // The target def is resolved at drop time because toggling a row's radio
+    // replaces its TabDef object.
+    private fun siteDropListener(targetPreset: Preset, targetDefProvider: () -> TabDef?): View.OnDragListener {
+        return View.OnDragListener { v, event ->
+            when (event.action) {
+                DragEvent.ACTION_DRAG_STARTED -> true
+                DragEvent.ACTION_DRAG_ENTERED -> {
+                    v.setBackgroundColor(Color.parseColor("#E3F2FD"))
+                    true
+                }
+                DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED -> {
+                    v.setBackgroundColor(Color.TRANSPARENT)
+                    true
+                }
+                DragEvent.ACTION_DROP -> {
+                    v.setBackgroundColor(Color.TRANSPARENT)
+                    val drag = event.localState as? DragSite ?: return@OnDragListener false
+                    val targetDef = targetDefProvider()
+                    if (drag.def === targetDef) return@OnDragListener true
+                    val srcList = drag.preset.tabs
+                    val srcIdx = srcList.indexOfFirst { it === drag.def }
+                    if (srcIdx < 0) return@OnDragListener false
+                    srcList.removeAt(srcIdx)
+                    val dstList = targetPreset.tabs
+                    var dstIdx = if (targetDef == null) dstList.size
+                    else dstList.indexOfFirst { it === targetDef }
+                    if (dstIdx < 0) dstIdx = dstList.size
+                    dstList.add(dstIdx, drag.def)
+                    persistPresets()
+                    Log.i(TAG, "Moved site '${drag.def.title}' -> preset '${targetPreset.name}' at $dstIdx")
+                    refreshPresetList()
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun tabLabelText(title: String): String =
+        if (title.length > TAB_TITLE_MAX) title.substring(0, TAB_TITLE_MAX) + "…" else title
+
+    // Edit a registered site's name and URL from the settings list. The change
+    // follows into the live tab: its header label updates, and if the URL
+    // changed and the tab was already loaded, it navigates to the new URL
+    // (an unloaded tab simply loads the new URL on first selection).
+    private fun showEditSiteDialog(preset: Preset, def: TabDef, onUpdated: (TabDef) -> Unit) {
+        val titleEt = EditText(this).apply {
+            setText(def.title)
+            hint = "名前"
+            setSingleLine()
+        }
+        val urlEt = EditText(this).apply {
+            setText(def.url)
+            hint = "https://..."
+            setSingleLine()
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(titleEt)
+            addView(urlEt)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("サイトを編集")
+            .setView(box)
+            .setPositiveButton("保存") { _, _ ->
+                val urlRaw = urlEt.text.toString()
+                if (urlRaw.isBlank()) {
+                    Toast.makeText(this, "URL を入力してください", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val idx = preset.tabs.indexOfFirst { it === def }
+                if (idx < 0) return@setPositiveButton
+                val updated = TabDef(
+                    titleEt.text.toString().ifBlank { def.title },
+                    normalizeUrl(urlRaw),
+                    def.pauseBg
+                )
+                preset.tabs[idx] = updated
+                persistPresets()
+                tabs.firstOrNull { it.def === def }?.let { t ->
+                    val urlChanged = t.def.url != updated.url
+                    t.def = updated
+                    t.label.text = tabLabelText(updated.title)
+                    if (urlChanged) {
+                        loadFavicon(t)
+                        if (t.loaded) t.webView.loadUrl(updated.url)
+                    }
+                }
+                Log.i(TAG, "Site edited: '${updated.title}' -> ${updated.url}")
+                onUpdated(updated)
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun removeSite(preset: Preset, def: TabDef) {
+        val idx = preset.tabs.indexOfFirst { it === def }
+        if (idx < 0) return
+        preset.tabs.removeAt(idx)
+        persistPresets()
+        Log.i(TAG, "Removed site '${def.title}' from preset '${preset.name}'")
+        refreshPresetList()
+    }
+
+    // Name-input dialog that stays open on validation error (returns an error
+    // message) and dismisses only on success (returns null).
+    private fun showNameDialog(
+        title: String, initial: String, submitLabel: String,
+        onSubmit: (String) -> String?
+    ) {
+        val et = EditText(this).apply {
+            hint = "プリセット名"
+            setSingleLine()
+            setText(initial)
+            setSelection(text.length)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(et)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(box)
+            .setPositiveButton(submitLabel, null)
+            .setNegativeButton("キャンセル", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val name = et.text.toString().trim()
+                val error = onSubmit(name)
+                if (error != null) {
+                    Toast.makeText(this, error, Toast.LENGTH_SHORT).show()
+                } else {
+                    dialog.dismiss()
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showRenamePresetDialog(preset: Preset) {
+        showNameDialog("プリセット名を変更", preset.name, "保存") { name ->
+            if (name.isEmpty()) return@showNameDialog "プリセット名を入力してください"
+            if (presets.any { it !== preset && it.name == name }) {
+                return@showNameDialog "同名のプリセットが既にあります"
+            }
+            val idx = presets.indexOfFirst { it === preset }
+            if (idx < 0) return@showNameDialog null
+            val wasLast = store.lastPresetName == preset.name
+            val renamed = Preset(name, preset.tabs)
+            presets[idx] = renamed
+            if (currentPreset === preset) {
+                currentPreset = renamed
+                btnPreset.text = name
+            }
+            if (wasLast && !isSecondaryWindow) store.lastPresetName = name
+            persistPresets()
+            Log.i(TAG, "Renamed preset '${preset.name}' -> '$name'")
+            refreshPresetList()
+            null
+        }
+    }
+
+    private fun showNewPresetDialog() {
+        showNameDialog("プリセットを追加", "", "追加") { name ->
+            if (name.isEmpty()) return@showNameDialog "プリセット名を入力してください"
+            if (presets.any { it.name == name }) {
+                return@showNameDialog "同名のプリセットが既にあります"
+            }
+            presets.add(Preset(name, mutableListOf()))
+            persistPresets()
+            Log.i(TAG, "Added preset '$name' (0 tabs)")
+            refreshPresetList()
+            null
+        }
+    }
+
+    private fun confirmDeletePreset(preset: Preset) {
+        if (presets.size <= 1) {
+            Toast.makeText(this, "最後のプリセットは削除できません", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("プリセットを削除")
+            .setMessage("「${preset.name}」を削除しますか？")
+            .setPositiveButton("削除") { _, _ ->
+                val idx = presets.indexOfFirst { it === preset }
+                if (idx >= 0) presets.removeAt(idx)
+                persistPresets()
+                Log.i(TAG, "Deleted preset '${preset.name}'")
+                if (currentPreset === preset) {
+                    openPreset(presets.first())
+                } else {
+                    refreshPresetList()
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    override fun onDestroy() {
+        bgHandler.removeCallbacksAndMessages(null)
+        tabs.toList().forEach { removeTab(it) }
+        super.onDestroy()
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    companion object {
+        private const val TAG = PresetStore.TAG
+        private const val EXTRA_PRESET = "extra_preset"
+        // Grace period before a background tab is actually paused.
+        private const val PAUSE_GRACE_MS = 150_000L
+        // Max characters of a site title shown on a tab header.
+        private const val TAB_TITLE_MAX = 12
+    }
+}

@@ -4,7 +4,22 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
+import android.Manifest
+import android.app.DownloadManager
 import android.content.Intent
+import android.content.ActivityNotFoundException
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Environment
+import android.os.Message
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.webkit.PermissionRequest
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.core.widget.doOnTextChanged
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -57,6 +72,8 @@ class MainActivity : Activity() {
         var bgPaused = false
         // Scheduled pause (grace period) while this tab is in the background.
         var pendingPause: Runnable? = null
+        // True for popup (window.open) tabs: never stored in a preset, never undoable.
+        var temporary = false
     }
 
     // Local state carried through a site-row drag (settings preset list).
@@ -88,6 +105,15 @@ class MainActivity : Activity() {
     private lateinit var btnNavShare: ImageButton
     private lateinit var navUrl: TextView
     private lateinit var btnPreset: Button
+    private lateinit var btnNavFind: ImageButton
+    private lateinit var findBar: LinearLayout
+    private lateinit var findInput: EditText
+    private lateinit var findCount: TextView
+
+    // File chooser (page <input type=file>) callback awaiting the picker result.
+    private var fileCallback: ValueCallback<Array<Uri>>? = null
+    // Microphone request from the page, held while the OS permission dialog is up.
+    private var pendingMicRequest: PermissionRequest? = null
 
     private lateinit var defaultUa: String
     private var suppressUaCallback = false
@@ -135,6 +161,149 @@ class MainActivity : Activity() {
         override fun onHideCustomView() {
             Log.i(TAG, "onHideCustomView")
             exitFullscreen()
+        }
+
+        // ---- File attach ----
+        override fun onShowFileChooser(
+            webView: WebView,
+            filePathCallback: ValueCallback<Array<Uri>>,
+            fileChooserParams: FileChooserParams
+        ): Boolean {
+            Log.i(TAG, "onShowFileChooser mode=${fileChooserParams.mode} accept=${fileChooserParams.acceptTypes.joinToString()}")
+            // A new request supersedes the previous one; finish it so the page input does not hang.
+            fileCallback?.onReceiveValue(null)
+            fileCallback = filePathCallback
+            val intent = try {
+                fileChooserParams.createIntent()
+            } catch (e: Exception) {
+                Log.w(TAG, "createIntent failed, using GET_CONTENT fallback: ${e.message}")
+                fallbackFileIntent(fileChooserParams)
+            }
+            return try {
+                startActivityForResult(intent, REQ_FILE_CHOOSER)
+                true
+            } catch (e: ActivityNotFoundException) {
+                Log.w(TAG, "No activity for file chooser: ${e.message}")
+                fileCallback = null
+                filePathCallback.onReceiveValue(null)
+                false
+            } catch (e: Exception) {
+                Log.w(TAG, "File chooser launch failed: ${e.message}")
+                fileCallback = null
+                filePathCallback.onReceiveValue(null)
+                false
+            }
+        }
+
+        // ---- Microphone (audio capture only) ----
+        override fun onPermissionRequest(request: PermissionRequest) {
+            val res = request.resources
+            Log.i(TAG, "onPermissionRequest origin=${request.origin} resources=${res.joinToString()}")
+            val audioOnly = res.isNotEmpty() && res.all { it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }
+            if (!audioOnly) {
+                Log.i(TAG, "Permission denied (only audio capture is supported): ${res.joinToString()}")
+                request.deny()
+                return
+            }
+            if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED
+            ) {
+                Log.i(TAG, "Mic granted (OS permission already held)")
+                request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                return
+            }
+            // Only one OS dialog at a time: a newer request replaces (denies) the older one.
+            pendingMicRequest?.let {
+                Log.i(TAG, "Mic request superseded; denying previous")
+                it.deny()
+            }
+            pendingMicRequest = request
+            Log.i(TAG, "Mic: asking OS runtime permission")
+            ActivityCompat.requestPermissions(
+                this@MainActivity, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC
+            )
+        }
+
+        override fun onPermissionRequestCanceled(request: PermissionRequest) {
+            if (pendingMicRequest === request) {
+                Log.i(TAG, "Mic request canceled by page")
+                pendingMicRequest = null
+            }
+        }
+
+        // ---- Popup windows (temporary tab) ----
+        override fun onCreateWindow(
+            view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message
+        ): Boolean {
+            Log.i(TAG, "onCreateWindow dialog=$isDialog gesture=$isUserGesture")
+            val transport = resultMsg.obj as? WebView.WebViewTransport
+            if (transport == null) {
+                Log.w(TAG, "onCreateWindow: no WebViewTransport")
+                return false
+            }
+            // createTab attaches settings/clients before the transport is handed over.
+            val tab = createTab(TabDef("新しいウィンドウ", "about:blank", pauseBg = false), temporary = true)
+            tab.loaded = true // the popup's content is supplied by the opener, not by def.url
+            selectTab(tab)
+            transport.webView = tab.webView
+            resultMsg.sendToTarget()
+            Log.i(TAG, "Popup opened as temporary tab (tabs=${tabs.size})")
+            return true
+        }
+
+        override fun onCloseWindow(window: WebView) {
+            val tab = tabs.firstOrNull { it.webView === window }
+            Log.i(TAG, "onCloseWindow found=${tab != null}")
+            if (tab == null) return
+            // Do not destroy the WebView from inside its own callback.
+            bgHandler.post { if (tabs.contains(tab)) closeTab(tab, showUndo = false) }
+        }
+    }
+
+    private fun fallbackFileIntent(params: WebChromeClient.FileChooserParams): Intent {
+        val types = params.acceptTypes.filter { it.isNotBlank() }
+        return Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = if (types.size == 1) types[0] else "*/*"
+            if (types.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, types.toTypedArray())
+            if (params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_FILE_CHOOSER) {
+            val cb = fileCallback
+            fileCallback = null
+            val result = if (resultCode == RESULT_OK) {
+                WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            } else null
+            Log.i(TAG, "File chooser result code=$resultCode files=${result?.size ?: 0}")
+            cb?.onReceiveValue(result)
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        @Suppress("DEPRECATION")
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_MIC) return
+        val req = pendingMicRequest ?: return
+        pendingMicRequest = null
+        val ok = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        if (ok) {
+            Log.i(TAG, "Mic permission granted by user")
+            req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+        } else {
+            Log.i(TAG, "Mic permission denied by user")
+            req.deny()
         }
     }
 
@@ -199,6 +368,10 @@ class MainActivity : Activity() {
         btnNavShare = findViewById(R.id.btnNavShare)
         navUrl = findViewById(R.id.navUrl)
         btnPreset = findViewById(R.id.btnPreset)
+        btnNavFind = findViewById(R.id.btnNavFind)
+        findBar = findViewById(R.id.findBar)
+        findInput = findViewById(R.id.findInput)
+        findCount = findViewById(R.id.findCount)
 
         store = PresetStore(this)
         defaultUa = WebSettings.getDefaultUserAgent(this)
@@ -314,7 +487,35 @@ class MainActivity : Activity() {
             if (suppressNavCallback) return@setOnCheckedChangeListener
             store.navBar = checked
             navBar.visibility = if (checked) View.VISIBLE else View.GONE
+            // The find bar hangs off the nav bar: hide it together.
+            if (!checked) closeFindBar()
             Log.i(TAG, "Nav bar: $checked")
+        }
+
+        // Find in page.
+        btnNavFind.apply {
+            setOnClickListener { openFindBar() }
+            addPressScale(this)
+        }
+        findInput.doOnTextChanged { _, _, _, _ -> runFind() }
+        findInput.setOnEditorActionListener { _, actionId, event ->
+            val enter = actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE ||
+                (event != null && event.keyCode == android.view.KeyEvent.KEYCODE_ENTER &&
+                    event.action == android.view.KeyEvent.ACTION_DOWN)
+            if (enter) findStep(true)
+            enter
+        }
+        findViewById<TextView>(R.id.btnFindNext).apply {
+            setOnClickListener { findStep(true) }
+            addPressScale(this)
+        }
+        findViewById<TextView>(R.id.btnFindPrev).apply {
+            setOnClickListener { findStep(false) }
+            addPressScale(this)
+        }
+        findViewById<TextView>(R.id.btnFindClose).apply {
+            setOnClickListener { closeFindBar() }
+            addPressScale(this)
         }
 
         findViewById<Button>(R.id.btnClearCache).setOnClickListener { clearCacheOnly() }
@@ -329,6 +530,55 @@ class MainActivity : Activity() {
             ?: presets.first()
         if (isSecondaryWindow) Log.i(TAG, "Secondary window for preset '${start.name}'")
         openPreset(start)
+    }
+
+    // ---------- Find in page ----------
+
+    private fun openFindBar() {
+        if (selected == null) return
+        findBar.visibility = View.VISIBLE
+        findInput.requestFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.showSoftInput(findInput, InputMethodManager.SHOW_IMPLICIT)
+        Log.i(TAG, "Find bar opened")
+        runFind()
+    }
+
+    private fun closeFindBar() {
+        if (findBar.visibility != View.VISIBLE) return
+        tabs.forEach { it.webView.clearMatches() }
+        findInput.setText("")
+        findCount.text = ""
+        findBar.visibility = View.GONE
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(findInput.windowToken, 0)
+        Log.i(TAG, "Find bar closed")
+    }
+
+    private fun runFind() {
+        val wv = selected?.webView ?: return
+        val q = findInput.text.toString()
+        if (q.isEmpty()) {
+            wv.clearMatches()
+            findCount.text = ""
+            return
+        }
+        Log.i(TAG, "findAllAsync '${q.length} chars'")
+        wv.findAllAsync(q)
+    }
+
+    private fun findStep(forward: Boolean) {
+        if (findInput.text.isEmpty()) return
+        selected?.webView?.findNext(forward)
+    }
+
+    private fun onFindResult(active: Int, total: Int, done: Boolean) {
+        if (findInput.text.isEmpty()) {
+            findCount.text = ""
+            return
+        }
+        findCount.text = if (total == 0) "0件" else "${active + 1}/${total}件"
+        if (done) Log.i(TAG, "Find result: ${if (total == 0) 0 else active + 1}/$total")
     }
 
     // ---------- Button press feedback (Uruha v3.5 section 7.1: scale 0.96 / 150ms ease-out) ----------
@@ -400,7 +650,7 @@ class MainActivity : Activity() {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createTab(def: TabDef, insertAt: Int = -1): BrowserTab {
+    private fun createTab(def: TabDef, insertAt: Int = -1, temporary: Boolean = false): BrowserTab {
         Log.i(TAG, "Create tab '${def.title}' -> ${def.url}")
         // WebView decides dark rendering from the theme of the context it is
         // created with: a light app theme keeps every page light no matter
@@ -422,7 +672,7 @@ class MainActivity : Activity() {
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
         s.javaScriptCanOpenWindowsAutomatically = true
-        s.setSupportMultipleWindows(false)
+        s.setSupportMultipleWindows(true)
         s.builtInZoomControls = true
         s.displayZoomControls = false
         s.userAgentString = currentUa()
@@ -431,21 +681,28 @@ class MainActivity : Activity() {
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
 
         wv.webChromeClient = chromeClient
+        wv.setFindListener { active, total, done ->
+            if (selected?.webView === wv) onFindResult(active, total, done)
+        }
+        wv.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+            startDownload(url, userAgent, contentDisposition, mimetype)
+        }
 
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val scheme = request.url.scheme
-                // Keep http(s) inside the WebView; ignore other schemes (intent:, etc.).
-                return !(scheme == "http" || scheme == "https" || scheme == "about")
+                // Keep http(s) inside the WebView; hand every other scheme to the system.
+                if (scheme == "http" || scheme == "https" || scheme == "about") return false
+                openExternalLink(request.url)
+                return true
             }
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 Log.d(TAG, "[${def.title}] onPageStarted $url")
                 if (selected?.webView === view) updateNavBar()
-                if (favicon != null) {
+                if (url != null) {
                     tabs.firstOrNull { it.webView === view }?.let { t ->
-                        t.icon.setImageBitmap(favicon)
-                        t.icon.visibility = View.VISIBLE
+                        updateFavicon(t, url, favicon)
                     }
                 }
             }
@@ -454,6 +711,13 @@ class MainActivity : Activity() {
                 Log.d(TAG, "[${def.title}] onPageFinished $url")
                 CookieManager.getInstance().flush()
                 if (selected?.webView === view) updateNavBar()
+                tabs.firstOrNull { it.webView === view }?.let { t ->
+                    if (t.temporary) {
+                        // Popup tab: the header follows the page title.
+                        view.title?.takeIf { it.isNotBlank() }?.let { t.label.text = tabLabelText(it) }
+                    }
+                    if (url != null) updateFavicon(t, url, null)
+                }
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -511,6 +775,7 @@ class MainActivity : Activity() {
             addView(close)
         }
         val tab = BrowserTab(def, wv, header, icon, label, close)
+        tab.temporary = temporary
         label.setOnClickListener { selectTab(tab) }
         icon.setOnClickListener { selectTab(tab) }
         close.setOnClickListener { closeTab(tab) }
@@ -538,7 +803,14 @@ class MainActivity : Activity() {
             Log.i(TAG, "First load of tab '${tab.def.title}' -> ${tab.def.url}")
             tab.webView.loadUrl(tab.def.url)
         }
+        val prevSelected = selected
         selected = tab
+        // Find-in-page follows the visible tab: clear the old highlights and re-run on the new one.
+        if (prevSelected !== tab && findBar.visibility == View.VISIBLE) {
+            prevSelected?.webView?.clearMatches()
+            findCount.text = ""
+            runFind()
+        }
         tabs.forEach {
             val on = it === tab
             it.webView.visibility = if (on) View.VISIBLE else View.GONE
@@ -553,6 +825,49 @@ class MainActivity : Activity() {
         Log.i(TAG, "Selected tab '${tab.def.title}'")
         applyBackgroundPolicy()
         updateNavBar()
+    }
+
+    // ---------- Downloads / external links ----------
+
+    private fun startDownload(url: String, userAgent: String?, contentDisposition: String?, mimetype: String?) {
+        Log.i(TAG, "Download requested: url=$url mime=$mimetype")
+        try {
+            val fileName = URLUtil.guessFileName(url, contentDisposition, mimetype)
+            val req = DownloadManager.Request(Uri.parse(url)).apply {
+                if (!mimetype.isNullOrBlank()) setMimeType(mimetype)
+                CookieManager.getInstance().getCookie(url)?.let { addRequestHeader("Cookie", it) }
+                addRequestHeader("User-Agent", userAgent ?: currentUa())
+                setTitle(fileName)
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+            }
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val id = dm.enqueue(req)
+            Log.i(TAG, "Download enqueued id=$id file=$fileName")
+            Toast.makeText(this, "ダウンロードを開始しました：$fileName", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Log.w(TAG, "Download failed to start: ${e.message}", e)
+            Toast.makeText(this, "ダウンロードを開始できませんでした", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openExternalLink(uri: Uri) {
+        Log.i(TAG, "External link: scheme=${uri.scheme}")
+        try {
+            val intent = if (uri.scheme == "intent") {
+                Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+            } else {
+                Intent(Intent.ACTION_VIEW, uri)
+            }
+            intent.addCategory(Intent.CATEGORY_BROWSABLE)
+            intent.component = null
+            intent.selector = null
+            startActivity(intent)
+            Log.i(TAG, "External link opened")
+        } catch (e: Exception) {
+            Log.w(TAG, "External link failed: ${e.message}")
+            Toast.makeText(this, "このリンクは開けませんでした", Toast.LENGTH_SHORT).show()
+        }
     }
 
     // ---------- Navigation bar ----------
@@ -683,12 +998,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun closeTab(tab: BrowserTab) {
+    private fun closeTab(tab: BrowserTab, showUndo: Boolean = true) {
         val idx = tabs.indexOf(tab)
         val wasSelected = selected === tab
         // Remember deliberate closes so the external-add sync does not
         // resurrect this tab when the window regains focus.
-        sessionClosedKeys.add(tabKey(tab.def))
+        // Temporary (popup) tabs are not in any preset: nothing to remember or undo.
+        if (!tab.temporary) sessionClosedKeys.add(tabKey(tab.def))
         removeTab(tab)
         Log.i(TAG, "Closed tab '${tab.def.title}'")
         if (wasSelected) {
@@ -696,7 +1012,7 @@ class MainActivity : Activity() {
             val next = tabs.getOrNull(minOf(idx, tabs.size - 1))
             if (next != null) selectTab(next) else applyBackgroundPolicy()
         }
-        showUndoBar(tab.def, idx, wasSelected)
+        if (showUndo && !tab.temporary) showUndoBar(tab.def, idx, wasSelected)
         updateNavBar()
     }
 
@@ -785,11 +1101,25 @@ class MainActivity : Activity() {
     // ---------- Favicons ----------
 
     private fun loadFavicon(tab: BrowserTab) {
+        updateFavicon(tab, tab.def.url, null)
+    }
+
+    // The tab icon always follows the page the tab is currently showing:
+    // navigating to another site replaces it, navigating back restores it.
+    // (Previously the icon was only set at tab creation or when a page
+    // happened to hand over a favicon, so it went stale after navigation.)
+    private fun updateFavicon(tab: BrowserTab, url: String, provided: Bitmap?) {
         val host = try {
-            java.net.URI(tab.def.url).host
+            java.net.URI(url).host
         } catch (e: Exception) {
             null
         } ?: return
+        if (provided != null) {
+            synchronized(faviconCache) { faviconCache[host] = provided }
+            tab.icon.setImageBitmap(provided)
+            tab.icon.visibility = View.VISIBLE
+            return
+        }
         synchronized(faviconCache) {
             val cached = faviconCache[host]
             if (cached != null) {
@@ -797,8 +1127,15 @@ class MainActivity : Activity() {
                 tab.icon.visibility = View.VISIBLE
                 return
             }
-            if (!faviconLoading.add(host)) return
+            if (!faviconLoading.add(host)) {
+                // A fetch for this host is already running elsewhere; drop
+                // the stale icon from the previous site until it lands.
+                tab.icon.visibility = View.GONE
+                return
+            }
         }
+        // No icon known for this host yet: never keep the previous site's.
+        tab.icon.visibility = View.GONE
         Thread {
             val bmp = fetchFavicon(host)
             runOnUiThread {
@@ -807,8 +1144,16 @@ class MainActivity : Activity() {
                     if (bmp != null) faviconCache[host] = bmp
                 }
                 if (bmp != null && tabs.contains(tab)) {
-                    tab.icon.setImageBitmap(bmp)
-                    tab.icon.visibility = View.VISIBLE
+                    // Apply only if the tab is still on this host.
+                    val curHost = try {
+                        java.net.URI(tab.webView.url ?: tab.def.url).host
+                    } catch (e: Exception) {
+                        null
+                    }
+                    if (curHost == host) {
+                        tab.icon.setImageBitmap(bmp)
+                        tab.icon.visibility = View.VISIBLE
+                    }
                 }
             }
         }.start()
@@ -1468,6 +1813,10 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         bgHandler.removeCallbacksAndMessages(null)
+        fileCallback?.onReceiveValue(null)
+        fileCallback = null
+        pendingMicRequest?.deny()
+        pendingMicRequest = null
         tabs.toList().forEach { removeTab(it) }
         super.onDestroy()
     }
@@ -1477,6 +1826,8 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = PresetStore.TAG
         private const val EXTRA_PRESET = "extra_preset"
+        private const val REQ_FILE_CHOOSER = 4101
+        private const val REQ_MIC = 4102
         // Grace period before a background tab is actually paused.
         private const val PAUSE_GRACE_MS = 150_000L
         private const val UNDO_SHOW_MS = 4_000L

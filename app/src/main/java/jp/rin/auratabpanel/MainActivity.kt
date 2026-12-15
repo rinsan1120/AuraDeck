@@ -149,6 +149,17 @@ class MainActivity : Activity() {
             exitFullscreen()
             return
         }
+        if (settingsPanel.visibility == View.VISIBLE) {
+            toggleSettings(false)
+            return
+        }
+        // Page history next: external links followed inside a tab (e.g. an
+        // article link in X) must have a way back to where the user was.
+        val tab = selected
+        if (tab != null && tab.webView.canGoBack()) {
+            tab.webView.goBack()
+            return
+        }
         super.onBackPressed()
     }
 

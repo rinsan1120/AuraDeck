@@ -119,6 +119,21 @@ class MainActivity : Activity() {
     private var suppressUaCallback = false
     private var suppressDarkCallback = false
     private var suppressNavCallback = false
+    private var suppressClockCallback = false
+    private lateinit var swNavClock: Switch
+    private lateinit var navClock: TextView
+    private val clockHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val clockFormat = java.text.SimpleDateFormat("HH:mm", java.util.Locale.JAPAN).apply {
+        timeZone = java.util.TimeZone.getTimeZone("Asia/Tokyo")
+    }
+    private val clockTick = object : Runnable {
+        override fun run() {
+            navClock.text = clockFormat.format(java.util.Date())
+            // Fire again just after the next minute boundary.
+            val now = System.currentTimeMillis()
+            clockHandler.postDelayed(this, 60_000L - (now % 60_000L) + 50L)
+        }
+    }
 
     private val faviconCache = mutableMapOf<String, Bitmap>()
     private val faviconLoading = mutableSetOf<String>()
@@ -360,6 +375,8 @@ class MainActivity : Activity() {
         swDesktopUa = findViewById(R.id.swDesktopUa)
         swDarkPages = findViewById(R.id.swDarkPages)
         swNavBar = findViewById(R.id.swNavBar)
+        swNavClock = findViewById(R.id.swNavClock)
+        navClock = findViewById(R.id.navClock)
         navBar = findViewById(R.id.navBar)
         btnNavBack = findViewById(R.id.btnNavBack)
         btnNavForward = findViewById(R.id.btnNavForward)
@@ -489,8 +506,18 @@ class MainActivity : Activity() {
             navBar.visibility = if (checked) View.VISIBLE else View.GONE
             // The find bar hangs off the nav bar: hide it together.
             if (!checked) closeFindBar()
+            // Clock follows the nav bar; its own saved setting is left untouched.
+            updateNavClockSwitchEnabled(checked)
+            applyNavClock()
             Log.i(TAG, "Nav bar: $checked")
         }
+        swNavClock.setOnCheckedChangeListener { _, checked ->
+            if (suppressClockCallback) return@setOnCheckedChangeListener
+            store.navClock = checked
+            applyNavClock()
+            Log.i(TAG, "Nav clock: $checked")
+        }
+        applyNavClock()
 
         // Find in page.
         btnNavFind.apply {
@@ -692,7 +719,16 @@ class MainActivity : Activity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val scheme = request.url.scheme
                 // Keep http(s) inside the WebView; hand every other scheme to the system.
-                if (scheme == "http" || scheme == "https" || scheme == "about") return false
+                if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "blob") return false
+                // intent: links carrying an http(s) browser_fallback_url are completed in the web version.
+                if (scheme == "intent") {
+                    val fallback = intentFallbackUrl(request.url)
+                    if (fallback != null) {
+                        Log.i(TAG, "Intent link: opening browser_fallback_url in WebView: $fallback")
+                        view.loadUrl(fallback)
+                        return true
+                    }
+                }
                 openExternalLink(request.url)
                 return true
             }
@@ -848,6 +884,19 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             Log.w(TAG, "Download failed to start: ${e.message}", e)
             Toast.makeText(this, "ダウンロードを開始できませんでした", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Returns the http(s) S.browser_fallback_url of an intent: URI, or null if absent/invalid/not http(s). */
+    private fun intentFallbackUrl(uri: Uri): String? {
+        return try {
+            val intent = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+            val url = intent.getStringExtra("browser_fallback_url")?.trim()
+            val s = url?.let { Uri.parse(it).scheme?.lowercase() }
+            if (url != null && (s == "http" || s == "https")) url else null
+        } catch (e: Exception) {
+            Log.w(TAG, "Intent fallback parse failed: ${e.message}")
+            null
         }
     }
 
@@ -1197,6 +1246,26 @@ class MainActivity : Activity() {
         // skipped (see currentPresetDetached) so the deletion is not undone.
     }
 
+    // Show the clock only while the nav bar is shown and the clock setting is on;
+    // otherwise GONE and the update loop is stopped.
+    private fun applyNavClock() {
+        clockHandler.removeCallbacks(clockTick)
+        if (store.navBar && store.navClock) {
+            navClock.visibility = View.VISIBLE
+            clockTick.run()
+            Log.i(TAG, "Nav clock shown")
+        } else {
+            navClock.visibility = View.GONE
+            Log.i(TAG, "Nav clock hidden")
+        }
+    }
+
+    // Gray out the clock switch while the nav bar is off (saved value untouched).
+    private fun updateNavClockSwitchEnabled(navBarOn: Boolean) {
+        swNavClock.isEnabled = navBarOn
+        swNavClock.setTextColor(if (navBarOn) Color.BLACK else Color.parseColor("#9E9E9E"))
+    }
+
     private fun currentPresetDetached(): Boolean =
         currentPreset != null && presets.none { it === currentPreset }
 
@@ -1212,11 +1281,13 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         wasStopped = true
+        clockHandler.removeCallbacks(clockTick)
         super.onStop()
     }
 
     override fun onResume() {
         super.onResume()
+        applyNavClock()
         if (wasStopped) {
             wasStopped = false
             syncExternalAdditions()
@@ -1284,16 +1355,96 @@ class MainActivity : Activity() {
                 when (which) {
                     0 -> {
                         reloadPresets()
-                        showPresetPicker(
-                            "追加先のプリセット",
-                            presets.indexOfFirst { it === currentPreset },
-                            okLabel = "次へ"
-                        ) { target -> showSavePageDialog(target, pageTitle, pageUrl) }
+                        showAddTargetPicker(pageTitle, pageUrl)
                     }
                     1 -> sharePageExternally(pageTitle, pageUrl)
                 }
             }
             .show()
+    }
+
+    // Target chooser for "add to preset": existing presets plus a trailing
+    // "＋ 新しいプリセット" entry that leads to the create-and-add dialog.
+    private fun showAddTargetPicker(pageTitle: String, pageUrl: String) {
+        if (presets.isEmpty()) {
+            showNewPresetWithPageDialog(pageTitle, pageUrl)
+            return
+        }
+        val newIdx = presets.size
+        val names = (presets.map { it.name } + "＋ 新しいプリセット").toTypedArray()
+        var sel = presets.indexOfFirst { it === currentPreset }.coerceIn(0, presets.size - 1)
+        AlertDialog.Builder(this)
+            .setTitle("追加先のプリセット")
+            .setSingleChoiceItems(names, sel) { _, which -> sel = which }
+            .setPositiveButton("次へ") { _, _ ->
+                if (sel == newIdx) showNewPresetWithPageDialog(pageTitle, pageUrl)
+                else showSavePageDialog(presets[sel], pageTitle, pageUrl)
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    // Create a new preset containing just this page. Stays open on validation
+    // errors (Toast), like showNameDialog. Does not switch this window's preset
+    // nor open the tab; only the stored definitions change.
+    private fun showNewPresetWithPageDialog(pageTitle: String, pageUrl: String) {
+        val nameEt = EditText(this).apply {
+            hint = "プリセット名"
+            setSingleLine()
+        }
+        val titleEt = EditText(this).apply {
+            setText(pageTitle)
+            setSingleLine()
+        }
+        val urlTv = TextView(this).apply {
+            text = pageUrl
+            setTextColor(Color.parseColor("#555555"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(8), 0, 0)
+        }
+        val cbKeep = CheckBox(this).apply {
+            text = "バックグラウンドでも動作継続する"
+            setTextColor(Color.BLACK)
+            isChecked = false
+            setPadding(0, dp(10), 0, 0)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(nameEt)
+            addView(titleEt)
+            addView(urlTv)
+            addView(cbKeep)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("新しいプリセットに追加")
+            .setView(box)
+            .setPositiveButton("追加", null)
+            .setNegativeButton("キャンセル", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val name = nameEt.text.toString().trim()
+                if (name.isEmpty()) {
+                    Toast.makeText(this, "プリセット名を入力してください", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                // Refresh first so other windows' edits are not rolled back.
+                reloadPresets()
+                if (presets.any { it.name == name }) {
+                    Toast.makeText(this, "同名のプリセットが既にあります", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val title = titleEt.text.toString().ifBlank { pageTitle }
+                val def = TabDef(title, pageUrl, pauseBg = !cbKeep.isChecked)
+                presets.add(Preset(name, mutableListOf(def)))
+                persistPresets()
+                Log.i(TAG, "Created preset '$name' with page: $pageUrl")
+                Toast.makeText(this, "「$name」に追加しました", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
     }
 
     private fun showSavePageDialog(target: Preset, pageTitle: String, pageUrl: String) {
@@ -1432,6 +1583,10 @@ class MainActivity : Activity() {
             suppressNavCallback = true
             swNavBar.isChecked = store.navBar
             suppressNavCallback = false
+            suppressClockCallback = true
+            swNavClock.isChecked = store.navClock
+            suppressClockCallback = false
+            updateNavClockSwitchEnabled(store.navBar)
             refreshPresetList()
         }
     }
@@ -1812,6 +1967,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        clockHandler.removeCallbacksAndMessages(null)
         bgHandler.removeCallbacksAndMessages(null)
         fileCallback?.onReceiveValue(null)
         fileCallback = null

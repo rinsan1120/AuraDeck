@@ -89,6 +89,13 @@ class PresetStore(context: Context) {
             prefs.edit().putBoolean(KEY_DARK_PAGES, v).apply()
         }
 
+    // Current time (JST) shown at the right end of the nav bar.
+    var navClock: Boolean
+        get() = prefs.getBoolean(KEY_NAV_CLOCK, true)
+        set(v) {
+            prefs.edit().putBoolean(KEY_NAV_CLOCK, v).apply()
+        }
+
     companion object {
         const val TAG = "AuraTab"
         const val DEFAULT_PRESET_NAME = "メイン"
@@ -97,5 +104,6 @@ class PresetStore(context: Context) {
         private const val KEY_DESKTOP_UA = "desktop_ua"
         private const val KEY_DARK_PAGES = "dark_pages"
         private const val KEY_NAV_BAR = "nav_bar"
+        private const val KEY_NAV_CLOCK = "nav_clock"
     }
 }

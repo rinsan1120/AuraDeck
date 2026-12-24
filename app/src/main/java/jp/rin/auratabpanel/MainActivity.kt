@@ -5,12 +5,10 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
 import android.Manifest
-import android.app.DownloadManager
 import android.content.Intent
 import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Environment
 import android.os.Message
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -23,6 +21,7 @@ import androidx.core.widget.doOnTextChanged
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Rect
 import android.os.Bundle
 import android.util.Log
 import android.util.TypedValue
@@ -35,6 +34,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.webkit.CookieManager
+import android.webkit.MimeTypeMap
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -74,12 +74,22 @@ class MainActivity : Activity() {
         var pendingPause: Runnable? = null
         // True for popup (window.open) tabs: never stored in a preset, never undoable.
         var temporary = false
+        // Page to open on first load instead of def.url, after the Activity was recreated.
+        var restoreUrl: String? = null
     }
+
+    // What this window was showing when the system destroyed its Activity.
+    // urls holds (tabKey, last page URL or "") for every preset tab, in tab order.
+    private class RestoreState(
+        val presetName: String, val selectedKey: String?, val selectedIndex: Int,
+        val urls: List<Pair<String, String>>
+    )
 
     // Local state carried through a site-row drag (settings preset list).
     private class DragSite(val preset: Preset, val def: TabDef)
 
     private lateinit var store: PresetStore
+    private val downloader by lazy { FileDownloader(this) }
     private lateinit var presets: MutableList<Preset>
     private var currentPreset: Preset? = null
     // True when this window was launched as a secondary window for a specific
@@ -188,12 +198,7 @@ class MainActivity : Activity() {
             // A new request supersedes the previous one; finish it so the page input does not hang.
             fileCallback?.onReceiveValue(null)
             fileCallback = filePathCallback
-            val intent = try {
-                fileChooserParams.createIntent()
-            } catch (e: Exception) {
-                Log.w(TAG, "createIntent failed, using GET_CONTENT fallback: ${e.message}")
-                fallbackFileIntent(fileChooserParams)
-            }
+            val intent = fileChooserIntent(fileChooserParams)
             return try {
                 startActivityForResult(intent, REQ_FILE_CHOOSER)
                 true
@@ -275,8 +280,18 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun fallbackFileIntent(params: WebChromeClient.FileChooserParams): Intent {
-        val types = params.acceptTypes.filter { it.isNotBlank() }
+    // createIntent() does not cope with several accept types or with extensions
+    // such as ".csv", which can leave the wanted files greyed out. Filter only
+    // when every entry maps to a MIME type; otherwise show all files.
+    private fun fileChooserIntent(params: WebChromeClient.FileChooserParams): Intent {
+        val accepts = params.acceptTypes.flatMap { it.split(',') }
+            .map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val mimes = accepts.map {
+            if (it.startsWith(".")) MimeTypeMap.getSingleton().getMimeTypeFromExtension(it.drop(1))
+            else it.takeIf { m -> m.contains('/') }
+        }
+        val types = if (mimes.any { it == null }) emptyList() else mimes.filterNotNull().distinct()
+        Log.i(TAG, "File chooser types=${types.joinToString()}")
         return Intent(Intent.ACTION_GET_CONTENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = if (types.size == 1) types[0] else "*/*"
@@ -287,15 +302,28 @@ class MainActivity : Activity() {
         }
     }
 
+    // Photo pickers may return the selection only in clipData (even a single
+    // item), which parseResult does not necessarily read. Check it first.
+    private fun pickedUris(resultCode: Int, data: Intent?): Array<Uri>? {
+        val clip = data?.clipData
+        if (clip != null) {
+            val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+            if (uris.isNotEmpty()) return uris.toTypedArray()
+        }
+        return WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == REQ_FILE_CHOOSER) {
             val cb = fileCallback
             fileCallback = null
-            val result = if (resultCode == RESULT_OK) {
-                WebChromeClient.FileChooserParams.parseResult(resultCode, data)
-            } else null
-            Log.i(TAG, "File chooser result code=$resultCode files=${result?.size ?: 0}")
+            val result = if (resultCode == RESULT_OK) pickedUris(resultCode, data) else null
+            Log.i(
+                TAG,
+                "File chooser result code=$resultCode files=${result?.size ?: 0} " +
+                    "hasData=${data?.data != null} clip=${data?.clipData?.itemCount ?: 0}"
+            )
             cb?.onReceiveValue(result)
             return
         }
@@ -484,6 +512,7 @@ class MainActivity : Activity() {
         btnNavHome.apply {
             setOnClickListener {
                 val tab = selected ?: return@setOnClickListener
+                tab.restoreUrl = null
                 tab.webView.loadUrl(tab.def.url)
                 tab.loaded = true
             }
@@ -552,11 +581,67 @@ class MainActivity : Activity() {
         presets = store.loadPresets()
         val requested = intent?.getStringExtra(EXTRA_PRESET)
         isSecondaryWindow = requested != null
-        val start = presets.firstOrNull { it.name == requested }
+        // A recreated window goes back to what it was showing, even if the preset
+        // was switched after launch. If that preset is gone, start as usual.
+        val restore = readRestoreState(savedInstanceState)
+        val restored = restore?.let { r -> presets.firstOrNull { it.name == r.presetName } }
+        val start = restored
+            ?: presets.firstOrNull { it.name == requested }
             ?: presets.firstOrNull { it.name == store.lastPresetName }
             ?: presets.first()
         if (isSecondaryWindow) Log.i(TAG, "Secondary window for preset '${start.name}'")
-        openPreset(start)
+        openPreset(start, if (restored != null) restore else null)
+    }
+
+    // ---------- State across Activity recreation ----------
+
+    // Kept in the instance state, not in PresetStore: it is per window.
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val preset = currentPreset ?: return
+        // Popup tabs are temporary and are not restored.
+        val saved = tabs.filter { !it.temporary }
+        outState.putString(STATE_PRESET, preset.name)
+        outState.putInt(STATE_SELECTED_INDEX, saved.indexOfFirst { it === selected })
+        outState.putString(STATE_SELECTED_KEY, selected?.takeIf { !it.temporary }?.let { tabKey(it.def) })
+        outState.putStringArrayList(STATE_TAB_KEYS, ArrayList(saved.map { tabKey(it.def) }))
+        outState.putStringArrayList(STATE_TAB_URLS, ArrayList(saved.map { lastPageUrl(it) ?: "" }))
+        Log.i(TAG, "State saved: preset='${preset.name}' tabs=${saved.size}")
+    }
+
+    // Only http(s) pages can be reopened later (blob: and the like die with the WebView).
+    private fun lastPageUrl(tab: BrowserTab): String? {
+        val url = (if (tab.loaded) tab.webView.url else null) ?: tab.restoreUrl ?: return null
+        return url.takeIf { URLUtil.isNetworkUrl(it) }
+    }
+
+    private fun readRestoreState(state: Bundle?): RestoreState? {
+        val name = state?.getString(STATE_PRESET) ?: return null
+        val keys = state.getStringArrayList(STATE_TAB_KEYS).orEmpty()
+        val urls = state.getStringArrayList(STATE_TAB_URLS).orEmpty()
+        return RestoreState(
+            name, state.getString(STATE_SELECTED_KEY),
+            state.getInt(STATE_SELECTED_INDEX, -1), keys.zip(urls)
+        )
+    }
+
+    // Matches saved entries to the freshly built tabs by title+URL, so edits made
+    // to the preset in the meantime never crash. Returns the tab to select.
+    private fun applyRestoreState(state: RestoreState): BrowserTab? {
+        val remaining = state.urls.toMutableList()
+        tabs.forEach { t ->
+            val i = remaining.indexOfFirst { it.first == tabKey(t.def) }
+            if (i < 0) return@forEach
+            val url = remaining.removeAt(i).second
+            if (url.isNotEmpty()) {
+                t.restoreUrl = url
+                updateFavicon(t, url, null)
+            }
+        }
+        val target = tabs.getOrNull(state.selectedIndex)?.takeIf { tabKey(it.def) == state.selectedKey }
+            ?: tabs.firstOrNull { tabKey(it.def) == state.selectedKey }
+        Log.i(TAG, "State restored: preset='${state.presetName}' found selected=${target != null}")
+        return target
     }
 
     // ---------- Find in page ----------
@@ -658,7 +743,7 @@ class MainActivity : Activity() {
 
     // ---------- Presets / tabs ----------
 
-    private fun openPreset(preset: Preset) {
+    private fun openPreset(preset: Preset, restore: RestoreState? = null) {
         Log.i(TAG, "Opening preset '${preset.name}' with ${preset.tabs.size} tabs")
         sessionClosedKeys.clear()
         closeAllTabs()
@@ -666,7 +751,12 @@ class MainActivity : Activity() {
         btnPreset.text = preset.name
         if (!isSecondaryWindow) store.lastPresetName = preset.name
         preset.tabs.forEach { createTab(it) }
-        tabs.firstOrNull()?.let { selectTab(it) }
+        val target = restore?.let { applyRestoreState(it) }
+        (target ?: tabs.firstOrNull())?.let { selectTab(it) }
+        // A restored tab may sit outside the visible part of the tab strip.
+        target?.header?.let { h ->
+            h.post { h.requestRectangleOnScreen(Rect(0, 0, h.width, h.height), true) }
+        }
         refreshPresetList()
     }
 
@@ -711,12 +801,18 @@ class MainActivity : Activity() {
         wv.setFindListener { active, total, done ->
             if (selected?.webView === wv) onFindResult(active, total, done)
         }
+        downloader.attach(wv)
         wv.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
-            startDownload(url, userAgent, contentDisposition, mimetype)
+            downloader.download(wv, url, userAgent, contentDisposition, mimetype) {
+                closeEmptyPopup(wv)
+            }
         }
+        // Long press on an image or link offers to save it, as a browser does.
+        wv.setOnLongClickListener { showLongPressMenu(wv) }
 
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                Log.i(TAG, "Nav check: url=${request.url} mainFrame=${request.isForMainFrame} gesture=${request.hasGesture()} redirect=${request.isRedirect}")
                 val scheme = request.url.scheme
                 // Keep http(s) inside the WebView; hand every other scheme to the system.
                 if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "blob") return false
@@ -735,6 +831,7 @@ class MainActivity : Activity() {
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 Log.d(TAG, "[${def.title}] onPageStarted $url")
+                downloader.installHook(view)
                 if (selected?.webView === view) updateNavBar()
                 if (url != null) {
                     tabs.firstOrNull { it.webView === view }?.let { t ->
@@ -745,6 +842,7 @@ class MainActivity : Activity() {
 
             override fun onPageFinished(view: WebView, url: String?) {
                 Log.d(TAG, "[${def.title}] onPageFinished $url")
+                downloader.installHook(view)
                 CookieManager.getInstance().flush()
                 if (selected?.webView === view) updateNavBar()
                 tabs.firstOrNull { it.webView === view }?.let { t ->
@@ -836,8 +934,9 @@ class MainActivity : Activity() {
         if (settingsPanel.visibility == View.VISIBLE) toggleSettings(false)
         if (!tab.loaded) {
             tab.loaded = true
-            Log.i(TAG, "First load of tab '${tab.def.title}' -> ${tab.def.url}")
-            tab.webView.loadUrl(tab.def.url)
+            val url = tab.restoreUrl ?: tab.def.url
+            Log.i(TAG, "First load of tab '${tab.def.title}' -> $url")
+            tab.webView.loadUrl(url)
         }
         val prevSelected = selected
         selected = tab
@@ -865,26 +964,32 @@ class MainActivity : Activity() {
 
     // ---------- Downloads / external links ----------
 
-    private fun startDownload(url: String, userAgent: String?, contentDisposition: String?, mimetype: String?) {
-        Log.i(TAG, "Download requested: url=$url mime=$mimetype")
-        try {
-            val fileName = URLUtil.guessFileName(url, contentDisposition, mimetype)
-            val req = DownloadManager.Request(Uri.parse(url)).apply {
-                if (!mimetype.isNullOrBlank()) setMimeType(mimetype)
-                CookieManager.getInstance().getCookie(url)?.let { addRequestHeader("Cookie", it) }
-                addRequestHeader("User-Agent", userAgent ?: currentUa())
-                setTitle(fileName)
-                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+    // A popup opened only to start a download stays blank: close it.
+    private fun closeEmptyPopup(wv: WebView) {
+        val tab = tabs.firstOrNull { it.webView === wv } ?: return
+        val blank = wv.url.let { it == null || it == "about:blank" }
+        if (tab.temporary && blank && wv.copyBackForwardList().size == 0) closeTab(tab, showUndo = false)
+    }
+
+    // Returns false for anything else so that text selection keeps working.
+    private fun showLongPressMenu(wv: WebView): Boolean {
+        val hit = wv.hitTestResult
+        val target = hit.extra ?: return false
+        val image = hit.type == WebView.HitTestResult.IMAGE_TYPE ||
+            hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+        if (!image && hit.type != WebView.HitTestResult.SRC_ANCHOR_TYPE) return false
+        val save = if (image) "画像をダウンロード" else "リンク先をダウンロード"
+        AlertDialog.Builder(this)
+            .setItems(arrayOf(save, "アドレスをコピー")) { _, which ->
+                if (which == 0) {
+                    downloader.download(wv, target, null, null, null)
+                } else {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("URL", target))
+                }
             }
-            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            val id = dm.enqueue(req)
-            Log.i(TAG, "Download enqueued id=$id file=$fileName")
-            Toast.makeText(this, "ダウンロードを開始しました：$fileName", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            Log.w(TAG, "Download failed to start: ${e.message}", e)
-            Toast.makeText(this, "ダウンロードを開始できませんでした", Toast.LENGTH_SHORT).show()
-        }
+            .show()
+        return true
     }
 
     /** Returns the http(s) S.browser_fallback_url of an intent: URI, or null if absent/invalid/not http(s). */
@@ -893,15 +998,20 @@ class MainActivity : Activity() {
             val intent = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
             val url = intent.getStringExtra("browser_fallback_url")?.trim()
             val s = url?.let { Uri.parse(it).scheme?.lowercase() }
+            if (url == null) {
+                Log.i(TAG, "Intent fallback: none")
+            } else if (s != "http" && s != "https") {
+                Log.i(TAG, "Intent fallback: non-http scheme=$s")
+            }
             if (url != null && (s == "http" || s == "https")) url else null
         } catch (e: Exception) {
-            Log.w(TAG, "Intent fallback parse failed: ${e.message}")
+            Log.w(TAG, "Intent fallback parse failed: ${e.javaClass.name}: ${e.message}")
             null
         }
     }
 
     private fun openExternalLink(uri: Uri) {
-        Log.i(TAG, "External link: scheme=${uri.scheme}")
+        Log.i(TAG, "External link: url=$uri scheme=${uri.scheme}")
         try {
             val intent = if (uri.scheme == "intent") {
                 Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
@@ -914,7 +1024,7 @@ class MainActivity : Activity() {
             startActivity(intent)
             Log.i(TAG, "External link opened")
         } catch (e: Exception) {
-            Log.w(TAG, "External link failed: ${e.message}")
+            Log.w(TAG, "External link failed: ${e.javaClass.name}: ${e.message}")
             Toast.makeText(this, "このリンクは開けませんでした", Toast.LENGTH_SHORT).show()
         }
     }
@@ -1849,6 +1959,7 @@ class MainActivity : Activity() {
                     t.def = updated
                     t.label.text = tabLabelText(updated.title)
                     if (urlChanged) {
+                        t.restoreUrl = null
                         loadFavicon(t)
                         if (t.loaded) t.webView.loadUrl(updated.url)
                     }
@@ -1982,6 +2093,11 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = PresetStore.TAG
         private const val EXTRA_PRESET = "extra_preset"
+        private const val STATE_PRESET = "state_preset"
+        private const val STATE_SELECTED_KEY = "state_selected_key"
+        private const val STATE_SELECTED_INDEX = "state_selected_index"
+        private const val STATE_TAB_KEYS = "state_tab_keys"
+        private const val STATE_TAB_URLS = "state_tab_urls"
         private const val REQ_FILE_CHOOSER = 4101
         private const val REQ_MIC = 4102
         // Grace period before a background tab is actually paused.

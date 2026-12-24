@@ -17,7 +17,9 @@ class PresetStore(context: Context) {
         Preset(
             DEFAULT_PRESET_NAME,
             mutableListOf(
-                TabDef("Google", "https://www.google.com")
+                TabDef("Muse", "https://muse.ai"),
+                TabDef("Claude", "https://claude.ai"),
+                TabDef("X", "https://x.com")
             )
         )
     )
@@ -83,12 +85,6 @@ class PresetStore(context: Context) {
             prefs.edit().putBoolean(KEY_NAV_BAR, v).apply()
         }
 
-    var darkPages: Boolean
-        get() = prefs.getBoolean(KEY_DARK_PAGES, true)
-        set(v) {
-            prefs.edit().putBoolean(KEY_DARK_PAGES, v).apply()
-        }
-
     // Current time (JST) shown at the right end of the nav bar.
     var navClock: Boolean
         get() = prefs.getBoolean(KEY_NAV_CLOCK, true)
@@ -96,9 +92,15 @@ class PresetStore(context: Context) {
             prefs.edit().putBoolean(KEY_NAV_CLOCK, v).apply()
         }
 
+    var darkPages: Boolean
+        get() = prefs.getBoolean(KEY_DARK_PAGES, true)
+        set(v) {
+            prefs.edit().putBoolean(KEY_DARK_PAGES, v).apply()
+        }
+
     companion object {
         const val TAG = "AuraTab"
-        const val DEFAULT_PRESET_NAME = "メイン"
+        const val DEFAULT_PRESET_NAME = "いつもの"
         private const val KEY_PRESETS = "presets_json"
         private const val KEY_LAST = "last_preset"
         private const val KEY_DESKTOP_UA = "desktop_ua"

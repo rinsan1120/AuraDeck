@@ -520,6 +520,15 @@ class MainActivity : Activity() {
         webContainer.width * store.flickPercent / 100f
     )
 
+    private fun showLicenses() {
+        val text = assets.open("third_party_notices.txt").bufferedReader().use { it.readText() }
+        AlertDialog.Builder(this)
+            .setTitle("ライセンス")
+            .setMessage(text)
+            .setPositiveButton("閉じる", null)
+            .show()
+    }
+
     // Sliders: distance 10..50% in steps of 5, time 0.2..1.0s in steps of 0.1.
     private fun setupFlickSettings() {
         val distanceLabel = findViewById<TextView>(R.id.txtFlickDistance)
@@ -626,6 +635,7 @@ class MainActivity : Activity() {
         buildOverlays()
         store = PresetStore(this)
         setupFlickSettings()
+        findViewById<Button>(R.id.btnLicenses).setOnClickListener { showLicenses() }
         flickTrail = FlickTrailView(this)
         addContentView(
             flickTrail,

@@ -92,6 +92,26 @@ class PresetStore(context: Context) {
             prefs.edit().putBoolean(KEY_NAV_CLOCK, v).apply()
         }
 
+    // Page text size in percent.
+    // Flick back/forward: required stroke (% of page width) and time limit.
+    var flickPercent: Int
+        get() = prefs.getInt("flick_percent", 15)
+        set(v) {
+            prefs.edit().putInt("flick_percent", v).apply()
+        }
+
+    var flickMaxMs: Int
+        get() = prefs.getInt("flick_max_ms", 500)
+        set(v) {
+            prefs.edit().putInt("flick_max_ms", v).apply()
+        }
+
+    var textZoom: Int
+        get() = prefs.getInt(KEY_TEXT_ZOOM, 100)
+        set(v) {
+            prefs.edit().putInt(KEY_TEXT_ZOOM, v).apply()
+        }
+
     var darkPages: Boolean
         get() = prefs.getBoolean(KEY_DARK_PAGES, true)
         set(v) {
@@ -107,5 +127,6 @@ class PresetStore(context: Context) {
         private const val KEY_DARK_PAGES = "dark_pages"
         private const val KEY_NAV_BAR = "nav_bar"
         private const val KEY_NAV_CLOCK = "nav_clock"
+        private const val KEY_TEXT_ZOOM = "text_zoom"
     }
 }

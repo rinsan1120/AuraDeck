@@ -7,6 +7,7 @@
     android:orientation="vertical">
 
     <LinearLayout
+        android:id="@+id/topBar"
         android:layout_width="match_parent"
         android:layout_height="48dp"
         android:background="#2B2B2B"
@@ -157,6 +158,18 @@
             android:singleLine="true"
             android:textColor="#BDBDBD"
             android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/btnNavText"
+            android:layout_width="48dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="4dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:contentDescription="文字の大きさ"
+            android:gravity="center"
+            android:text="Aa"
+            android:textColor="#FFFFFF"
+            android:textSize="15sp" />
 
         <ImageButton
             android:id="@+id/btnNavFind"
@@ -342,6 +355,42 @@
                     android:minHeight="48dp"
                     android:text="現在時刻（JST）を表示"
                     android:textColor="#000000" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:text="フリックで戻る・進む"
+                    android:textColor="#000000"
+                    android:textSize="18sp" />
+
+                <TextView
+                    android:id="@+id/txtFlickDistance"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:textColor="#000000" />
+
+                <SeekBar
+                    android:id="@+id/seekFlickDistance"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:max="8"
+                    android:minHeight="48dp" />
+
+                <TextView
+                    android:id="@+id/txtFlickTime"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:textColor="#000000" />
+
+                <SeekBar
+                    android:id="@+id/seekFlickTime"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:max="8"
+                    android:minHeight="48dp" />
 
                 <TextView
                     android:layout_width="match_parent"
